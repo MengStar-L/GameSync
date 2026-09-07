@@ -1,7 +1,11 @@
+import { deriveOverallTaskStatus } from "./task-coordinator.js";
+
 const ACTIVE_STATUSES = new Set(["queued", "syncing"]);
 const OFFLINE_STATUSES = new Set(["offline", "retrying"]);
 
 export function deriveSyncStatus({ catalog = {}, background = {}, covers = {}, saves = {} } = {}) {
+  const input = arguments[0] || {};
+  if (input.tasks) return deriveOverallTaskStatus(input.tasks);
   const coverStates = Object.values(covers);
   const saveStates = Object.values(saves);
   const active =
@@ -31,6 +35,9 @@ export function deriveSyncStatus({ catalog = {}, background = {}, covers = {}, s
   }
 
   const failedSave = saveStates.find((item) => item?.status === "failed" || item?.status === "conflict");
+  if (background.status === "failed") {
+    return { state: "degraded", message: background.message || "部分存档同步失败" };
+  }
   if (failedSave) {
     return { state: "degraded", message: failedSave.message || "部分内容尚未同步" };
   }

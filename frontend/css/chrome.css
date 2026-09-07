@@ -368,12 +368,19 @@ body.is-maximized .wc-icon-max {
   .chrome-nav {
     flex: 1;
     min-width: 0;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+  }
+
+  .chrome-nav::-webkit-scrollbar {
+    display: none;
   }
 
   .chrome-tab {
-    flex: 1;
-    min-width: 0;
-    padding: 0 5px;
+    flex: 0 0 auto;
+    min-width: max-content;
+    padding: 0 9px;
     font-size: 12px;
     white-space: nowrap;
   }

@@ -517,10 +517,10 @@ export function mount(root, ctx) {
   const secArch = section(
     "arch",
     "架构说明",
-    archRow("database", "主账号 D1 · 目录索引中心", "游戏目录、账号与偏好的索引数据集中存放在主账号的 D1 数据库，多设备由此对齐。"),
-    archRow("hardDrive", "R2 · 存档对象存储", "存档备份以对象形式写入 R2 存储桶；副账号提供额外的 R2 存储池。"),
-    archRow("folder", "WebDAV 模式", "主账号选择 WebDAV 时，目录索引与存档对象都存放在 DAV 服务器的指定目录（catalog / manifests / objects），Nextcloud、坚果云、NAS 皆可接入。"),
-    archRow("cloud", "多账号分摊额度", "配置多个 Cloudflare 账号即可分摊各自的免费额度，存档越多越推荐。"),
+    archRow("cloud", "WebDAV · 主同步连接", "一个主连接承载目录和对象；可保存其他连接，并通过完整迁移切换服务器。"),
+    archRow("database", "catalog/ · 目录状态", "游戏目录、连接、偏好和同步版本存放在 WebDAV 根目录的 catalog 区域。"),
+    archRow("folder", "manifests/ · 文件清单", "每个游戏的文件版本与校验信息独立保存，用于多设备同步和冲突判断。"),
+    archRow("hardDrive", "objects/ · 数据对象", "游戏存档、历史备份与封面统一写入 objects 区域。"),
     h("div", { class: "set-kvs set-arch-kvs" }, catalogKv.row, catalogSyncKv.row),
   );
 
@@ -551,7 +551,7 @@ export function mount(root, ctx) {
       onClick: async () => {
         if (importBtn.classList.contains("busy")) return;
         const yes = await ui.confirm({
-          message: "从备份恢复将覆盖当前云账号、游戏目录信息与同步偏好。当前设备身份会保留，本机游戏路径需要重新配置。\n确定继续吗？",
+          message: "从备份恢复将覆盖当前 WebDAV 连接、游戏目录信息与同步偏好。当前设备身份会保留，本机游戏路径需要重新配置。\n确定继续吗？",
           confirmText: "继续恢复",
           cancelText: "取消",
           tone: "warn",
@@ -578,7 +578,7 @@ export function mount(root, ctx) {
     h(
       "p",
       { class: "set-note" },
-      "包含 API Key、云账号及明文凭据，不包含存档文件和本机游戏路径。",
+      "包含应用设置、WebDAV 连接与已配置的 API 密钥，不包含存档文件和本机游戏路径。",
     ),
     h("div", { class: "set-actions" }, exportBtn, importBtn),
   );

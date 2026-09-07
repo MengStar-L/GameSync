@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	goruntime "runtime"
@@ -11,6 +12,12 @@ import (
 	"strings"
 	"sync"
 	"time"
+)
+
+var (
+	ErrDeletePrimaryAccount    = errors.New("cannot delete the primary storage account; switch primary storage first")
+	ErrDeleteEnabledAccount    = errors.New("cannot delete an enabled storage account; disable it first")
+	ErrDeleteReferencedAccount = errors.New("cannot delete a referenced storage account; migrate or remove its game, backup, cover, migration, and handoff references first")
 )
 
 type Store struct {
@@ -61,6 +68,9 @@ func (s *Store) ImportState(data []byte) error {
 	if err != nil {
 		return err
 	}
+	if err := validateStateLocalPathIDs(imported); err != nil {
+		return fmt.Errorf("import state: %w", err)
+	}
 	backgroundSyncIntervalPresent := preferencesJSONFieldPresent(data, "backgroundSyncIntervalSeconds")
 	clearPortableMachinePaths(&imported)
 
@@ -74,6 +84,9 @@ func (s *Store) ImportState(data []byte) error {
 	}
 	currentDevice := s.state.Device
 	s.state = imported
+	// Remote cleanup journals contain local routes and must never be replaced by
+	// an imported portable snapshot.
+	s.state.PendingGameCleanups = cloneState(previousState).PendingGameCleanups
 	if !backgroundSyncIntervalPresent || !IsValidBackgroundSyncInterval(s.state.Preferences.BackgroundSyncIntervalSeconds) {
 		s.state.Preferences.BackgroundSyncIntervalSeconds = DefaultBackgroundSyncIntervalSeconds
 	}
@@ -85,14 +98,20 @@ func (s *Store) ImportState(data []byte) error {
 		s.state.Games = []Game{}
 	}
 	if s.state.Accounts == nil {
-		s.state.Accounts = []CloudflareAccount{}
+		s.state.Accounts = []StorageAccount{}
 	}
 	if s.state.Activities == nil {
 		s.state.Activities = []SyncActivity{}
 	}
+	if s.state.PendingGameCleanups == nil {
+		s.state.PendingGameCleanups = []PendingGameCleanup{}
+	}
+	for index := range s.state.PendingGameCleanups {
+		s.state.PendingGameCleanups[index] = normalizePendingGameCleanup(s.state.PendingGameCleanups[index])
+	}
 	s.ensureTombstonesLocked()
 	s.normalizeCatalogTimestampsLocked()
-	s.rememberAccountAliasesLocked(s.normalizeWebdavAccountsLocked(time.Now()))
+	s.rememberAccountAliasesLocked(s.normalizeStorageAccountsLocked(time.Now()))
 	s.normalizeAccountsLocked()
 	s.reorderAccountsLocked()
 	s.assignAccountNamesLocked()
@@ -111,40 +130,50 @@ func (s *Store) IsFirstLaunch() bool {
 	return len(s.state.Games) == 0 && len(s.state.Accounts) == 0
 }
 
-func (s *Store) UpsertAccount(account CloudflareAccount) (CloudflareAccount, error) {
+func (s *Store) UpsertAccount(account StorageAccount) (StorageAccount, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.ensureTombstonesLocked()
 
 	account.ID = strings.TrimSpace(account.ID)
 	account.Name = strings.TrimSpace(account.Name)
-	account.AccountID = strings.TrimSpace(account.AccountID)
-	account.APIToken = strings.TrimSpace(account.APIToken)
-	account.D1DatabaseID = strings.TrimSpace(account.D1DatabaseID)
-	account.R2Bucket = strings.TrimSpace(account.R2Bucket)
-	account.R2AccessKeyID = strings.TrimSpace(account.R2AccessKeyID)
-	account.R2SecretAccessKey = strings.TrimSpace(account.R2SecretAccessKey)
-	account.Provider = strings.ToLower(strings.TrimSpace(account.Provider))
 	account.WebdavURL = strings.TrimSpace(account.WebdavURL)
 	account.WebdavUsername = strings.TrimSpace(account.WebdavUsername)
-	account.WebdavPassword = strings.TrimSpace(account.WebdavPassword)
 	account.WebdavRoot = strings.TrimSpace(account.WebdavRoot)
 	account.VerificationState = strings.TrimSpace(account.VerificationState)
-	if AccountProvider(account) == ProviderWebdav {
-		normalized, err := NormalizeWebdavAccount(account)
-		if err != nil {
-			return CloudflareAccount{}, err
+	normalized, err := NormalizeStorageAccount(account)
+	if err != nil {
+		return StorageAccount{}, err
+	}
+	account = normalized
+
+	existingIndex := -1
+	for index := range s.state.Accounts {
+		if s.state.Accounts[index].ID != account.ID {
+			continue
 		}
-		account = normalized
+		existingIndex = index
+		existing := s.state.Accounts[index]
+		if account.WebdavPassword == "" {
+			account.WebdavPassword = existing.WebdavPassword
+		}
+		account.IsPrimary = existing.IsPrimary
+		if account.LastVerifiedAt == nil {
+			account.LastVerifiedAt = cloneTimePointer(existing.LastVerifiedAt)
+		}
+		if account.VerificationState == "" {
+			account.VerificationState = existing.VerificationState
+			account.LastError = existing.LastError
+			account.UsedBytes = existing.UsedBytes
+		}
+		if !account.CredentialsBackedUp && account.CredentialRevision == existing.CredentialRevision {
+			account.CredentialsBackedUp = existing.CredentialsBackedUp
+		}
+		break
 	}
 
-	// 按 provider 校验必填项：webdav 三项必填，cloudflare 维持原校验
-	if AccountProvider(account) == ProviderWebdav {
-		if account.WebdavURL == "" || account.WebdavUsername == "" || account.WebdavPassword == "" {
-			return CloudflareAccount{}, errors.New(msgWebdavConfigIncomplete)
-		}
-	} else if account.AccountID == "" || account.R2Bucket == "" || account.R2AccessKeyID == "" || account.R2SecretAccessKey == "" {
-		return CloudflareAccount{}, errors.New("Cloudflare account R2 config is incomplete")
+	if account.WebdavURL == "" || account.WebdavUsername == "" || strings.TrimSpace(account.WebdavPassword) == "" {
+		return StorageAccount{}, errors.New(msgWebdavConfigIncomplete)
 	}
 
 	isFirstAccount := len(s.state.Accounts) == 0
@@ -153,18 +182,9 @@ func (s *Store) UpsertAccount(account CloudflareAccount) (CloudflareAccount, err
 	}
 	if !isFirstAccount {
 		account.IsPrimary = false
-		for index := range s.state.Accounts {
-			if s.state.Accounts[index].ID == account.ID {
-				account.IsPrimary = s.state.Accounts[index].IsPrimary
-				break
-			}
+		if existingIndex >= 0 {
+			account.IsPrimary = s.state.Accounts[existingIndex].IsPrimary
 		}
-	}
-	if account.IsPrimary && AccountProvider(account) != ProviderWebdav && (account.APIToken == "" || account.D1DatabaseID == "") {
-		return CloudflareAccount{}, errors.New("primary Cloudflare account D1 config is incomplete")
-	}
-	if account.ID == "" {
-		account.ID = NewID()
 	}
 	if account.VerificationState == "" {
 		account.VerificationState = "pending"
@@ -189,13 +209,13 @@ func (s *Store) UpsertAccount(account CloudflareAccount) (CloudflareAccount, err
 		s.state.Accounts = append(s.state.Accounts, account)
 	}
 	delete(s.state.Tombstones.Accounts, account.ID)
-	s.rememberAccountAliasesLocked(s.normalizeWebdavAccountsLocked(now))
+	s.rememberAccountAliasesLocked(s.normalizeStorageAccountsLocked(now))
 	s.normalizeAccountsLocked()
 	s.reorderAccountsLocked()
 	s.assignAccountNamesLocked()
 
 	if err := s.saveLocked(); err != nil {
-		return CloudflareAccount{}, err
+		return StorageAccount{}, err
 	}
 
 	return account, nil
@@ -204,7 +224,7 @@ func (s *Store) UpsertAccount(account CloudflareAccount) (CloudflareAccount, err
 // UpdateAccountVerification 只回写账号验证结果字段（M2）。
 // 不整体 Upsert：验证耗时数秒，期间 pull 合并进来的他机配置不能被启动快照冲掉；
 // 且刻意不触碰 CatalogUpdatedAt——验证结果是本机观测值，不是目录编辑。
-func (s *Store) UpdateAccountVerification(accountID string, verificationState string, lastVerifiedAt *time.Time, lastError string, usageWarning string, usedBytes int64, tokenExpiresAt *time.Time, credentialsBackedUp bool) error {
+func (s *Store) UpdateAccountVerification(accountID string, verificationState string, lastVerifiedAt *time.Time, lastError string, usedBytes int64, credentialsBackedUp bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -220,9 +240,7 @@ func (s *Store) UpdateAccountVerification(accountID string, verificationState st
 		account.VerificationState = strings.TrimSpace(verificationState)
 		account.LastVerifiedAt = cloneTimePointer(lastVerifiedAt)
 		account.LastError = strings.TrimSpace(lastError)
-		account.UsageWarning = strings.TrimSpace(usageWarning)
 		account.UsedBytes = usedBytes
-		account.TokenExpiresAt = cloneTimePointer(tokenExpiresAt)
 		account.CredentialsBackedUp = credentialsBackedUp
 		return s.saveLocked()
 	}
@@ -234,45 +252,25 @@ func (s *Store) UpdateAccountVerification(accountID string, verificationState st
 // isPrimary=true、enabled=true、沿用既有命名规则命名；全部游戏改挂新账号 id 并清零
 // 同步锚点（含 PendingRemoteCleanups）、LastSync 置 nil、LaunchRestoreOverride 清空、
 // StorageUpdatedAt 推进。目录标脏由此处一并完成，云端收敛由调用方负责。
-func (s *Store) SwitchPrimaryStorage(account CloudflareAccount) (CloudflareAccount, error) {
+func (s *Store) SwitchPrimaryStorage(account StorageAccount) (StorageAccount, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.ensureTombstonesLocked()
 
 	account.ID = strings.TrimSpace(account.ID)
 	account.Name = strings.TrimSpace(account.Name)
-	account.AccountID = strings.TrimSpace(account.AccountID)
-	account.APIToken = strings.TrimSpace(account.APIToken)
-	account.D1DatabaseID = strings.TrimSpace(account.D1DatabaseID)
-	account.R2Bucket = strings.TrimSpace(account.R2Bucket)
-	account.R2AccessKeyID = strings.TrimSpace(account.R2AccessKeyID)
-	account.R2SecretAccessKey = strings.TrimSpace(account.R2SecretAccessKey)
-	account.Provider = strings.ToLower(strings.TrimSpace(account.Provider))
 	account.WebdavURL = strings.TrimSpace(account.WebdavURL)
 	account.WebdavUsername = strings.TrimSpace(account.WebdavUsername)
-	account.WebdavPassword = strings.TrimSpace(account.WebdavPassword)
 	account.WebdavRoot = strings.TrimSpace(account.WebdavRoot)
 	account.VerificationState = strings.TrimSpace(account.VerificationState)
-	if AccountProvider(account) == ProviderWebdav {
-		normalized, err := NormalizeWebdavAccount(account)
-		if err != nil {
-			return CloudflareAccount{}, err
-		}
-		account = normalized
+	normalized, err := NormalizeStorageAccount(account)
+	if err != nil {
+		return StorageAccount{}, err
 	}
+	account = normalized
 
-	// 新账号即将成为主账号，按主账号标准校验必填项（与 UpsertAccount 同一套规则）
-	if AccountProvider(account) == ProviderWebdav {
-		if account.WebdavURL == "" || account.WebdavUsername == "" || account.WebdavPassword == "" {
-			return CloudflareAccount{}, errors.New(msgWebdavConfigIncomplete)
-		}
-	} else {
-		if account.AccountID == "" || account.R2Bucket == "" || account.R2AccessKeyID == "" || account.R2SecretAccessKey == "" {
-			return CloudflareAccount{}, errors.New("Cloudflare account R2 config is incomplete")
-		}
-		if account.APIToken == "" || account.D1DatabaseID == "" {
-			return CloudflareAccount{}, errors.New("primary Cloudflare account D1 config is incomplete")
-		}
+	if account.WebdavURL == "" || account.WebdavUsername == "" || strings.TrimSpace(account.WebdavPassword) == "" {
+		return StorageAccount{}, errors.New(msgWebdavConfigIncomplete)
 	}
 
 	now := time.Now()
@@ -289,9 +287,6 @@ func (s *Store) SwitchPrimaryStorage(account CloudflareAccount) (CloudflareAccou
 		}
 	}
 
-	if account.ID == "" {
-		account.ID = NewID()
-	}
 	account.IsPrimary = true
 	account.Enabled = true
 	if account.VerificationState == "" {
@@ -315,6 +310,9 @@ func (s *Store) SwitchPrimaryStorage(account CloudflareAccount) (CloudflareAccou
 	// 全部游戏改挂新账号并重置同步锚点：Anchor 整体清零（含 PendingRemoteCleanups）
 	for index := range s.state.Games {
 		game := &s.state.Games[index]
+		if game.ManagementDisabled {
+			continue
+		}
 		game.StorageAccountID = account.ID
 		game.BackupStorageAccountID = account.ID
 		if strings.TrimSpace(game.AutoBackupAccountID) != "" {
@@ -331,6 +329,7 @@ func (s *Store) SwitchPrimaryStorage(account CloudflareAccount) (CloudflareAccou
 			game.TagsUpdatedAt,
 			game.SyncConfigUpdatedAt,
 			game.StorageUpdatedAt,
+			game.SteamIntegrationUpdatedAt,
 			game.RuntimeUpdatedAt,
 		)
 	}
@@ -343,7 +342,7 @@ func (s *Store) SwitchPrimaryStorage(account CloudflareAccount) (CloudflareAccou
 	s.state.CatalogSync.LastError = ""
 
 	if err := s.saveLocked(); err != nil {
-		return CloudflareAccount{}, err
+		return StorageAccount{}, err
 	}
 	for _, saved := range s.state.Accounts {
 		if saved.ID == account.ID {
@@ -356,56 +355,129 @@ func (s *Store) SwitchPrimaryStorage(account CloudflareAccount) (CloudflareAccou
 func (s *Store) DeleteAccount(accountID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.ensureTombstonesLocked()
 
 	accountID = strings.TrimSpace(accountID)
 	if accountID == "" {
 		return errors.New("account id is empty")
 	}
 
-	nextAccounts := make([]CloudflareAccount, 0, len(s.state.Accounts))
-	found := false
-	for _, account := range s.state.Accounts {
-		if account.ID == accountID {
-			found = true
-			continue
+	accountIndex := -1
+	for index := range s.state.Accounts {
+		if s.state.Accounts[index].ID == accountID {
+			accountIndex = index
+			break
 		}
-		nextAccounts = append(nextAccounts, account)
 	}
-	if !found {
+	if accountIndex == -1 {
 		return fmt.Errorf("account %s not found", accountID)
 	}
+	account := s.state.Accounts[accountIndex]
+	if account.IsPrimary {
+		return fmt.Errorf("%w: %s", ErrDeletePrimaryAccount, accountID)
+	}
+	if account.Enabled {
+		return fmt.Errorf("%w: %s", ErrDeleteEnabledAccount, accountID)
+	}
+	if s.storageAccountReferencedLocked(accountID) {
+		return fmt.Errorf("%w: %s", ErrDeleteReferencedAccount, accountID)
+	}
+
+	s.ensureTombstonesLocked()
 	now := time.Now()
 	s.state.Tombstones.Accounts[accountID] = now
-	s.state.Accounts = nextAccounts
+	s.state.Accounts = slices.Delete(s.state.Accounts, accountIndex, accountIndex+1)
 	s.normalizeAccountsLocked()
+	for index := range s.state.Accounts {
+		if !s.state.Accounts[index].IsPrimary || s.state.Accounts[index].Enabled {
+			continue
+		}
+		s.state.Accounts[index].Enabled = true
+		s.state.Accounts[index].CatalogUpdatedAt = now
+	}
 	s.reorderAccountsLocked()
 	s.assignAccountNamesLocked()
 
-	fallback := s.firstEnabledAccountLocked("")
-	for index := range s.state.Games {
-		changed := false
-		if s.state.Games[index].StorageAccountID == accountID {
-			s.state.Games[index].StorageAccountID = fallback
-			changed = true
-		}
-		if s.state.Games[index].BackupStorageAccountID == accountID {
-			s.state.Games[index].BackupStorageAccountID = fallback
-			changed = true
-		}
-		for filename, mappedAccountID := range s.state.Games[index].BackupLocations {
-			if mappedAccountID == accountID {
-				s.state.Games[index].BackupLocations[filename] = fallback
-				changed = true
-			}
-		}
-		if changed {
-			s.state.Games[index].StorageUpdatedAt = now
-			s.state.Games[index].CatalogUpdatedAt = now
+	return s.saveLocked()
+}
+
+func (s *Store) storageAccountReferencedLocked(accountID string) bool {
+	for _, game := range s.state.Games {
+		if gameReferencesStorageAccount(game, accountID) {
+			return true
 		}
 	}
+	if handoff := s.state.LastStorageHandoff; handoff != nil {
+		if sameStorageAccountID(handoff.SourceAccountID, accountID) ||
+			sameStorageAccountID(handoff.TargetAccountID, accountID) {
+			return true
+		}
+	}
+	if migration := s.state.StorageMigration; migration != nil {
+		if sameStorageAccountID(migration.SourceAccountID, accountID) ||
+			sameStorageAccountID(migration.TargetAccountID, accountID) {
+			return true
+		}
+		for _, item := range migration.Items {
+			if sameStorageAccountID(item.SourceAccountID, accountID) {
+				return true
+			}
+		}
+		for _, game := range migration.TargetGames {
+			if gameReferencesStorageAccount(game, accountID) {
+				return true
+			}
+		}
+	}
+	for _, cleanup := range s.state.PendingGameCleanups {
+		if sameStorageAccountID(cleanup.CatalogAccountID, accountID) ||
+			sameStorageAccountID(cleanup.StorageAccountID, accountID) ||
+			sameStorageAccountID(cleanup.CoverAccountID, accountID) {
+			return true
+		}
+		for _, backupAccountID := range cleanup.BackupAccountIDs {
+			if sameStorageAccountID(backupAccountID, accountID) {
+				return true
+			}
+		}
+	}
+	return false
+}
 
-	return s.saveLocked()
+func gameReferencesStorageAccount(game Game, accountID string) bool {
+	if sameStorageAccountID(game.StorageAccountID, accountID) ||
+		sameStorageAccountID(game.AutoBackupAccountID, accountID) ||
+		sameStorageAccountID(game.BackupStorageAccountID, accountID) ||
+		sameStorageAccountID(game.CoverCloudAccountID, accountID) ||
+		sameStorageAccountID(game.Anchor.StorageAccountID, accountID) ||
+		coverReferenceUsesAccount(game.CoverPath, accountID) ||
+		coverReferenceUsesAccount(game.CoverSource, accountID) {
+		return true
+	}
+	for _, mappedAccountID := range game.BackupLocations {
+		if sameStorageAccountID(mappedAccountID, accountID) {
+			return true
+		}
+	}
+	for _, record := range game.BackupRegistry {
+		if backupRecordReferencesStorageAccount(record, accountID) {
+			return true
+		}
+	}
+	return false
+}
+
+func backupRecordReferencesStorageAccount(record BackupRecord, accountID string) bool {
+	if !sameStorageAccountID(record.AccountID, accountID) {
+		return false
+	}
+	status := strings.ToLower(strings.TrimSpace(record.Status))
+	return record.DeletedAt == nil || record.PendingDelete ||
+		status == BackupStatusPendingDelete || status == BackupStatusDeleteFailed
+}
+
+func sameStorageAccountID(candidate, accountID string) bool {
+	accountID = strings.TrimSpace(accountID)
+	return accountID != "" && strings.TrimSpace(candidate) == accountID
 }
 
 func (s *Store) SetRecoveryStatus(update func(*RecoveryStatus)) error {
@@ -500,7 +572,7 @@ func (s *Store) LastKnownCatalogRevision() int64 {
 	return s.state.CatalogSync.LastKnownRevision
 }
 
-func (s *Store) PrimaryAccount() (CloudflareAccount, bool) {
+func (s *Store) PrimaryAccount() (StorageAccount, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, account := range s.state.Accounts {
@@ -508,13 +580,17 @@ func (s *Store) PrimaryAccount() (CloudflareAccount, bool) {
 			return account, true
 		}
 	}
-	return CloudflareAccount{}, false
+	return StorageAccount{}, false
 }
 
 func (s *Store) MergeRemoteCatalog(catalog RemoteCatalog) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := validateCatalogGameIDs(catalog); err != nil {
+		return err
+	}
 	catalog, aliases := NormalizeRemoteCatalogWebdavIdentities(catalog, time.Now())
+	s.repointAccountReferencesLocked(aliases)
 	s.rememberAccountAliasesLocked(aliases)
 	s.ensureTombstonesLocked()
 	mergeTombstones(s.state.Tombstones.Games, catalog.Tombstones.Games)
@@ -548,20 +624,26 @@ func (s *Store) MergeRemoteCatalog(catalog RemoteCatalog) error {
 			if current.CatalogUpdatedAt.After(remoteUpdatedAt) {
 				continue
 			}
+			remoteCredentialRevision := strings.TrimSpace(remoteAccount.CredentialRevision)
+			credentialRevisionChanged := remoteCredentialRevision != "" && remoteCredentialRevision != strings.TrimSpace(current.CredentialRevision)
 			current.ID = remoteAccount.ID
 			current.Name = firstNonEmpty(remoteAccount.Name, current.Name)
-			current.AccountID = firstNonEmpty(remoteAccount.AccountID, current.AccountID)
-			current.APIToken = firstNonEmpty(current.APIToken, remoteAccount.APIToken)
-			current.D1DatabaseID = firstNonEmpty(remoteAccount.D1DatabaseID, current.D1DatabaseID)
-			current.R2Bucket = firstNonEmpty(remoteAccount.R2Bucket, current.R2Bucket)
-			current.R2AccessKeyID = firstNonEmpty(current.R2AccessKeyID, remoteAccount.R2AccessKeyID)
-			current.R2SecretAccessKey = firstNonEmpty(current.R2SecretAccessKey, remoteAccount.R2SecretAccessKey)
-			// webdav 配置字段远端优先、密钥本地优先，与上方 cloudflare 各字段策略一致
-			current.Provider = firstNonEmpty(remoteAccount.Provider, current.Provider)
+			// Namespace configuration follows the catalog. A credential revision is
+			// adopted only when the matching secret was already decrypted by the
+			// caller; a public catalog row alone must not invalidate a usable secret.
 			current.WebdavURL = firstNonEmpty(remoteAccount.WebdavURL, current.WebdavURL)
 			current.WebdavUsername = firstNonEmpty(remoteAccount.WebdavUsername, current.WebdavUsername)
 			current.WebdavRoot = firstNonEmpty(remoteAccount.WebdavRoot, current.WebdavRoot)
-			current.WebdavPassword = firstNonEmpty(current.WebdavPassword, remoteAccount.WebdavPassword)
+			if credentialRevisionChanged && strings.TrimSpace(remoteAccount.WebdavPassword) != "" {
+				current.WebdavPassword = remoteAccount.WebdavPassword
+				current.CredentialRevision = remoteCredentialRevision
+				current.CredentialsBackedUp = remoteAccount.CredentialsBackedUp
+				current.VerificationState = firstNonEmpty(remoteAccount.VerificationState, "pending")
+				current.LastVerifiedAt = cloneTimePointer(remoteAccount.LastVerifiedAt)
+				current.LastError = remoteAccount.LastError
+			} else {
+				current.WebdavPassword = firstNonEmpty(current.WebdavPassword, remoteAccount.WebdavPassword)
+			}
 			current.IsPrimary = remoteAccount.IsPrimary
 			current.Enabled = remoteAccount.Enabled
 			current.CatalogUpdatedAt = remoteUpdatedAt
@@ -572,15 +654,9 @@ func (s *Store) MergeRemoteCatalog(catalog RemoteCatalog) error {
 			delete(s.state.Tombstones.Accounts, remoteAccount.ID)
 			continue
 		}
-		// 远端目录不含明文密钥：cloudflare 缺 R2 密钥、webdav 缺密码都视为待恢复凭据
-		missingRemoteSecrets := remoteAccount.R2AccessKeyID == "" || remoteAccount.R2SecretAccessKey == ""
-		if AccountProvider(remoteAccount) == ProviderWebdav {
-			missingRemoteSecrets = remoteAccount.WebdavPassword == ""
-		}
-		if missingRemoteSecrets {
-			remoteAccount.APIToken = ""
-			remoteAccount.R2AccessKeyID = ""
-			remoteAccount.R2SecretAccessKey = ""
+		// Remote catalogs never contain plaintext passwords. A new connection
+		// remains unusable until its encrypted credentials are restored.
+		if remoteAccount.WebdavPassword == "" {
 			remoteAccount.VerificationState = "invalid"
 			remoteAccount.LastError = msgCatalogMissingSecondaryCreds
 		} else if remoteAccount.VerificationState == "" || remoteAccount.VerificationState == "invalid" {
@@ -591,7 +667,7 @@ func (s *Store) MergeRemoteCatalog(catalog RemoteCatalog) error {
 		s.state.Accounts = append(s.state.Accounts, remoteAccount)
 		delete(s.state.Tombstones.Accounts, remoteAccount.ID)
 	}
-	s.state.Accounts = filterDeletedAccounts(s.state.Accounts, s.state.Tombstones.Accounts)
+	s.state.Accounts = s.filterDeletedAccountsLocked(s.state.Accounts)
 
 	localGameByID := make(map[string]Game, len(s.state.Games))
 	for _, game := range s.state.Games {
@@ -603,14 +679,27 @@ func (s *Store) MergeRemoteCatalog(catalog RemoteCatalog) error {
 	}
 	mergedGames := make([]Game, 0, len(s.state.Games)+len(catalog.Games))
 	seenGames := make(map[string]bool, len(catalog.Games))
+	pendingGameDeletes := make(map[string]bool, len(s.state.PendingGameCleanups))
+	for _, cleanup := range s.state.PendingGameCleanups {
+		pendingGameDeletes[strings.TrimSpace(cleanup.GameID)] = true
+	}
 	for _, remoteGame := range catalog.Games {
 		remoteGame.ID = strings.TrimSpace(remoteGame.ID)
 		if remoteGame.ID == "" {
 			continue
 		}
+		// A durable local delete transaction is stronger than a concurrently
+		// edited remote row until its tombstone is confirmed and payload cleanup
+		// completes. Otherwise a pull could resurrect the row between those two
+		// phases and make it unsafe to finish the deletion.
+		if pendingGameDeletes[remoteGame.ID] {
+			continue
+		}
 		remoteUpdatedAt := catalogGameTime(remoteGame)
-		// 墓碑放行判定用编辑时间而非 CatalogUpdatedAt：纯 runtime 写入不得穿透墓碑（M6）
-		if deletedAt, deleted := s.state.Tombstones.Games[remoteGame.ID]; deleted && !GameEditTimestamp(remoteGame).After(deletedAt) {
+		// Game deletion is terminal for an ID. A later remote edit cannot revive
+		// the row after this device has accepted its tombstone, because remote
+		// cleanup may already have removed objects under that immutable ID.
+		if _, deleted := s.state.Tombstones.Games[remoteGame.ID]; deleted {
 			continue
 		}
 		remoteGame.InstallPath = ""
@@ -623,10 +712,10 @@ func (s *Store) MergeRemoteCatalog(catalog RemoteCatalog) error {
 		}
 		mergedGames = append(mergedGames, remoteGame)
 		seenGames[remoteGame.ID] = true
-		delete(s.state.Tombstones.Games, remoteGame.ID)
 	}
 	for _, localGame := range s.state.Games {
-		if !seenGames[localGame.ID] && !tombstoneDeletes(GameEditTimestamp(localGame), s.state.Tombstones.Games[localGame.ID]) {
+		_, deleted := s.state.Tombstones.Games[localGame.ID]
+		if !seenGames[localGame.ID] && !deleted {
 			mergedGames = append(mergedGames, localGame)
 		}
 	}
@@ -726,6 +815,7 @@ func (s *Store) UpsertGame(game Game) (Game, error) {
 	game.Website = strings.TrimSpace(game.Website)
 	game.RawgSlug = strings.TrimSpace(game.RawgSlug)
 	game.RawgURL = strings.TrimSpace(game.RawgURL)
+	game.SteamAppID = strings.TrimSpace(game.SteamAppID)
 	game.StorageAccountID = strings.TrimSpace(game.StorageAccountID)
 	game.AutoBackupAccountID = strings.TrimSpace(game.AutoBackupAccountID)
 	game.BackupStorageAccountID = strings.TrimSpace(game.BackupStorageAccountID)
@@ -738,6 +828,9 @@ func (s *Store) UpsertGame(game Game) (Game, error) {
 	}
 	if game.ID == "" {
 		game.ID = NewID()
+	}
+	if err := ValidateGameID(game.ID); err != nil {
+		return Game{}, err
 	}
 	if game.CoverSourceType == "" {
 		switch {
@@ -770,20 +863,11 @@ func (s *Store) UpsertGame(game Game) (Game, error) {
 	}
 	s.normalizeGameStorageRoutingLocked(&game)
 	now := time.Now()
-	// 该 id 已被墓碑标记且本地列表无此游戏 → 是他机删除后的幽灵，禁止保存复活（M6）
+	// Game IDs are immutable and deletion is terminal. Even an inconsistent
+	// local row may not consume the tombstone through an ordinary update.
 	if _, deleted := s.state.Tombstones.Games[game.ID]; deleted {
-		exists := false
-		for index := range s.state.Games {
-			if s.state.Games[index].ID == game.ID {
-				exists = true
-				break
-			}
-		}
-		if !exists {
-			return Game{}, errors.New("该游戏已在其他设备被删除")
-		}
+		return Game{}, errors.New("该游戏已被删除，不能使用相同 ID 重新添加")
 	}
-	delete(s.state.Tombstones.Games, game.ID)
 
 	updated := false
 	for index := range s.state.Games {
@@ -795,6 +879,13 @@ func (s *Store) UpsertGame(game Game) (Game, error) {
 			if game.LastSync == nil && s.state.Games[index].LastSync != nil {
 				lastSyncCopy := *s.state.Games[index].LastSync
 				game.LastSync = &lastSyncCopy
+			}
+			if !sameSaveDirectory(current.SavePath, game.SavePath) {
+				game.Anchor = SyncAnchor{}
+				game.LastSync = nil
+				game.LaunchRestoreOverride = nil
+			} else {
+				rebaseSyncAnchorForRules(&game, current)
 			}
 			applyGameChangeTimestamps(&game, current, now)
 			s.state.Games[index] = game
@@ -808,6 +899,9 @@ func (s *Store) UpsertGame(game Game) (Game, error) {
 		game.TagsUpdatedAt = now
 		game.SyncConfigUpdatedAt = now
 		game.StorageUpdatedAt = now
+		if game.SteamAppID != "" || game.ManagementDisabled || !game.SteamIntegrationUpdatedAt.IsZero() {
+			game.SteamIntegrationUpdatedAt = now
+		}
 		game.RuntimeUpdatedAt = now
 		game.CatalogUpdatedAt = now
 		s.state.Games = append(s.state.Games, game)
@@ -826,25 +920,31 @@ func (s *Store) DeleteGame(gameID string) error {
 	s.ensureTombstonesLocked()
 
 	gameID = strings.TrimSpace(gameID)
-	if gameID == "" {
-		return errors.New("game id is empty")
+	if err := ValidateGameID(gameID); err != nil {
+		return err
 	}
 
 	nextGames := make([]Game, 0, len(s.state.Games))
-	found := false
+	var deletedGame *Game
 	for _, game := range s.state.Games {
 		if game.ID == gameID {
-			found = true
+			copy := game
+			deletedGame = &copy
 			continue
 		}
 		nextGames = append(nextGames, game)
 	}
-	if !found {
+	if deletedGame == nil {
 		return fmt.Errorf("game %s not found", gameID)
 	}
 
-	s.state.Tombstones.Games[gameID] = time.Now()
+	deletedAt := time.Now()
+	s.state.Tombstones.Games[gameID] = deletedAt
+	s.upsertPendingGameCleanupLocked(newPendingGameCleanup(s.state, *deletedGame, deletedAt))
 	s.state.Games = nextGames
+	s.state.CatalogSync.Dirty = true
+	s.state.CatalogSync.LastQueuedAt = &deletedAt
+	s.state.CatalogSync.LastError = ""
 	filteredFavorites := make([]string, 0, len(s.state.Preferences.FavoriteGames))
 	for _, favoriteID := range s.state.Preferences.FavoriteGames {
 		if favoriteID != gameID {
@@ -856,6 +956,158 @@ func (s *Store) DeleteGame(gameID string) error {
 		s.state.Preferences.FavoriteGamesUpdatedAt = time.Now()
 	}
 	return s.saveLocked()
+}
+
+// SavePendingGameCleanup persists monotonic progress for an existing deletion
+// transaction. Completion flags never move backwards when a stale worker
+// reports after a newer retry.
+func (s *Store) SavePendingGameCleanup(cleanup PendingGameCleanup) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cleanup.GameID = strings.TrimSpace(cleanup.GameID)
+	if err := ValidateGameID(cleanup.GameID); err != nil {
+		return err
+	}
+	for index := range s.state.PendingGameCleanups {
+		current := s.state.PendingGameCleanups[index]
+		if current.GameID != cleanup.GameID || !current.DeletedAt.Equal(cleanup.DeletedAt) {
+			continue
+		}
+		cleanup.TombstoneConfirmed = cleanup.TombstoneConfirmed || current.TombstoneConfirmed
+		cleanup.CatalogRecordsCleared = cleanup.CatalogRecordsCleared || current.CatalogRecordsCleared
+		cleanup.SaveObjectsCleared = cleanup.SaveObjectsCleared || current.SaveObjectsCleared
+		cleanup.CoverObjectsCleared = cleanup.CoverObjectsCleared || current.CoverObjectsCleared
+		cleanup.LocalArtifactsCleared = cleanup.LocalArtifactsCleared || current.LocalArtifactsCleared
+		if cleanup.Attempts < current.Attempts {
+			cleanup.Attempts = current.Attempts
+		}
+		if cleanup.BackupObjectsCleared == nil {
+			cleanup.BackupObjectsCleared = map[string]bool{}
+		}
+		for accountID, cleared := range current.BackupObjectsCleared {
+			if cleared {
+				cleanup.BackupObjectsCleared[accountID] = true
+			}
+		}
+		s.state.PendingGameCleanups[index] = normalizePendingGameCleanup(cleanup)
+		return s.saveLocked()
+	}
+	return fmt.Errorf("pending cleanup for game %s not found", cleanup.GameID)
+}
+
+// CompletePendingGameCleanup removes only the exact transaction instance. A
+// later deletion of a re-created game with the same ID is therefore untouched.
+func (s *Store) CompletePendingGameCleanup(gameID string, deletedAt time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	gameID = strings.TrimSpace(gameID)
+	if err := ValidateGameID(gameID); err != nil {
+		return err
+	}
+	for index, cleanup := range s.state.PendingGameCleanups {
+		if cleanup.GameID == gameID && cleanup.DeletedAt.Equal(deletedAt) {
+			s.state.PendingGameCleanups = slices.Delete(s.state.PendingGameCleanups, index, index+1)
+			return s.saveLocked()
+		}
+	}
+	return nil
+}
+
+func (s *Store) upsertPendingGameCleanupLocked(cleanup PendingGameCleanup) {
+	cleanup = normalizePendingGameCleanup(cleanup)
+	for index := range s.state.PendingGameCleanups {
+		if s.state.PendingGameCleanups[index].GameID == cleanup.GameID {
+			s.state.PendingGameCleanups[index] = cleanup
+			return
+		}
+	}
+	s.state.PendingGameCleanups = append(s.state.PendingGameCleanups, cleanup)
+}
+
+func newPendingGameCleanup(state AppState, game Game, deletedAt time.Time) PendingGameCleanup {
+	primaryAccountID := ""
+	for _, account := range state.Accounts {
+		if account.IsPrimary {
+			primaryAccountID = account.ID
+			break
+		}
+	}
+	if primaryAccountID == "" {
+		for _, account := range state.Accounts {
+			if account.Enabled {
+				primaryAccountID = account.ID
+				break
+			}
+		}
+	}
+	if primaryAccountID == "" && len(state.Accounts) > 0 {
+		primaryAccountID = state.Accounts[0].ID
+	}
+
+	storageAccountID := strings.TrimSpace(game.StorageAccountID)
+	if storageAccountID == "" {
+		storageAccountID = strings.TrimSpace(game.Anchor.StorageAccountID)
+	}
+	if storageAccountID == "" {
+		storageAccountID = primaryAccountID
+	}
+
+	backupIDs := []string{}
+	seenBackupIDs := map[string]bool{}
+	appendBackupID := func(accountID string) {
+		accountID = strings.TrimSpace(accountID)
+		if accountID == "" || seenBackupIDs[accountID] {
+			return
+		}
+		seenBackupIDs[accountID] = true
+		backupIDs = append(backupIDs, accountID)
+	}
+	appendBackupID(game.AutoBackupAccountID)
+	appendBackupID(game.BackupStorageAccountID)
+	for _, accountID := range game.BackupLocations {
+		appendBackupID(accountID)
+	}
+	for _, record := range game.BackupRegistry {
+		appendBackupID(record.AccountID)
+	}
+
+	coverAccountID := strings.TrimSpace(game.CoverCloudAccountID)
+	if coverAccountID == "" {
+		for _, reference := range []string{game.CoverSource, game.CoverPath} {
+			parsed, err := url.Parse(strings.TrimSpace(reference))
+			if err == nil && isCoverReferenceScheme(parsed.Scheme) {
+				coverAccountID = strings.TrimSpace(parsed.Hostname())
+				if coverAccountID != "" {
+					break
+				}
+			}
+		}
+	}
+
+	return normalizePendingGameCleanup(PendingGameCleanup{
+		GameID:               game.ID,
+		GameName:             game.Name,
+		DeletedAt:            deletedAt,
+		CatalogAccountID:     primaryAccountID,
+		StorageAccountID:     storageAccountID,
+		CoverAccountID:       coverAccountID,
+		BackupAccountIDs:     backupIDs,
+		BackupObjectsCleared: map[string]bool{},
+	})
+}
+
+func normalizePendingGameCleanup(cleanup PendingGameCleanup) PendingGameCleanup {
+	cleanup.GameID = strings.TrimSpace(cleanup.GameID)
+	cleanup.GameName = strings.TrimSpace(cleanup.GameName)
+	cleanup.CatalogAccountID = strings.TrimSpace(cleanup.CatalogAccountID)
+	cleanup.StorageAccountID = strings.TrimSpace(cleanup.StorageAccountID)
+	cleanup.CoverAccountID = strings.TrimSpace(cleanup.CoverAccountID)
+	cleanup.LastError = strings.TrimSpace(cleanup.LastError)
+	cleanup.BackupAccountIDs = normalizeStringList(cleanup.BackupAccountIDs)
+	if cleanup.BackupObjectsCleared == nil {
+		cleanup.BackupObjectsCleared = map[string]bool{}
+	}
+	return cleanup
 }
 
 func (s *Store) ReorderGames(gameIDs []string) error {
@@ -1036,6 +1288,7 @@ func (s *Store) UpdateGameSync(gameID string, anchor SyncAnchor, summary SyncSum
 			s.state.Games[index].TagsUpdatedAt,
 			s.state.Games[index].SyncConfigUpdatedAt,
 			s.state.Games[index].StorageUpdatedAt,
+			s.state.Games[index].SteamIntegrationUpdatedAt,
 			s.state.Games[index].RuntimeUpdatedAt,
 		)
 		return s.saveLocked()
@@ -1107,6 +1360,9 @@ func (s *Store) load() error {
 	if err := unprotectAppStateSecrets(&s.state); err != nil {
 		return fmt.Errorf("unprotect state secrets: %w", err)
 	}
+	if err := validateStateLocalPathIDs(s.state); err != nil {
+		return fmt.Errorf("validate state: %w", err)
+	}
 
 	if s.state.Device.ID == "" {
 		hostName, err := os.Hostname()
@@ -1132,13 +1388,19 @@ func (s *Store) load() error {
 		s.state.Games = []Game{}
 	}
 	if s.state.Accounts == nil {
-		s.state.Accounts = []CloudflareAccount{}
+		s.state.Accounts = []StorageAccount{}
 	}
 	if s.state.Activities == nil {
 		s.state.Activities = []SyncActivity{}
 	}
+	if s.state.PendingGameCleanups == nil {
+		s.state.PendingGameCleanups = []PendingGameCleanup{}
+	}
+	for index := range s.state.PendingGameCleanups {
+		s.state.PendingGameCleanups[index] = normalizePendingGameCleanup(s.state.PendingGameCleanups[index])
+	}
 	s.ensureTombstonesLocked()
-	s.rememberAccountAliasesLocked(s.normalizeWebdavAccountsLocked(time.Now()))
+	s.rememberAccountAliasesLocked(s.normalizeStorageAccountsLocked(time.Now()))
 	s.normalizeAccountsLocked()
 	s.reorderAccountsLocked()
 	s.assignAccountNamesLocked()
@@ -1170,6 +1432,9 @@ func preferencesJSONFieldPresent(content []byte, field string) bool {
 }
 
 func (s *Store) saveLocked() error {
+	if err := validateStateLocalPathIDs(s.state); err != nil {
+		return fmt.Errorf("validate state before save: %w", err)
+	}
 	state, err := protectAppStateSecrets(s.state)
 	if err != nil {
 		return fmt.Errorf("protect state secrets: %w", err)
@@ -1205,11 +1470,11 @@ func (s *Store) saveLocked() error {
 	return nil
 }
 
-func (s *Store) canonicalAccountsLocked() []CloudflareAccount {
+func (s *Store) canonicalAccountsLocked() []StorageAccount {
 	if len(s.state.Accounts) == 0 {
-		return []CloudflareAccount{}
+		return []StorageAccount{}
 	}
-	accounts := make([]CloudflareAccount, len(s.state.Accounts))
+	accounts := make([]StorageAccount, len(s.state.Accounts))
 	copy(accounts, s.state.Accounts)
 	return accounts
 }
@@ -1244,11 +1509,11 @@ func (s *Store) normalizeGameStorageRoutingLocked(game *Game) {
 	if game == nil {
 		return
 	}
-	if !s.hasAccountLocked(game.StorageAccountID) {
+	if strings.TrimSpace(game.StorageAccountID) == "" {
 		game.StorageAccountID = s.firstEnabledAccountLocked("")
 	}
 	if strings.TrimSpace(game.AutoBackupAccountID) == "" && !hasActiveAutoBackupRecord(*game) {
-		if !s.hasAccountLocked(game.BackupStorageAccountID) {
+		if strings.TrimSpace(game.BackupStorageAccountID) == "" {
 			game.BackupStorageAccountID = game.StorageAccountID
 		}
 	} else if strings.TrimSpace(game.BackupStorageAccountID) == "" && s.hasAccountLocked(game.AutoBackupAccountID) {
@@ -1298,11 +1563,12 @@ func defaultState() AppState {
 			Platform:      goruntime.GOOS + "/" + goruntime.GOARCH,
 			LastStartedAt: time.Now(),
 		},
-		Accounts:       []CloudflareAccount{},
-		Games:          []Game{},
-		Preferences:    DefaultPreferences(),
-		Activities:     []SyncActivity{},
-		RecoveryStatus: RecoveryStatus{},
+		Accounts:            []StorageAccount{},
+		Games:               []Game{},
+		PendingGameCleanups: []PendingGameCleanup{},
+		Preferences:         DefaultPreferences(),
+		Activities:          []SyncActivity{},
+		RecoveryStatus:      RecoveryStatus{},
 	}
 }
 
@@ -1313,6 +1579,14 @@ func (s *Store) normalizeAccountsLocked() {
 
 	primaryIndex := -1
 	for index := range s.state.Accounts {
+		// A remotely deleted account may remain locally only while a durable
+		// cleanup/migration/backup reference still needs its credentials. It must
+		// never be promoted back into an active routing role.
+		if s.accountDeletedByTombstoneLocked(s.state.Accounts[index]) {
+			s.state.Accounts[index].IsPrimary = false
+			s.state.Accounts[index].Enabled = false
+			continue
+		}
 		if s.state.Accounts[index].VerificationState == "" {
 			s.state.Accounts[index].VerificationState = "pending"
 		}
@@ -1329,13 +1603,21 @@ func (s *Store) normalizeAccountsLocked() {
 		return
 	}
 	for index := range s.state.Accounts {
-		if s.state.Accounts[index].Enabled {
+		if !s.accountDeletedByTombstoneLocked(s.state.Accounts[index]) && s.state.Accounts[index].Enabled {
 			primaryIndex = index
 			break
 		}
 	}
 	if primaryIndex == -1 {
-		primaryIndex = 0
+		for index := range s.state.Accounts {
+			if !s.accountDeletedByTombstoneLocked(s.state.Accounts[index]) {
+				primaryIndex = index
+				break
+			}
+		}
+	}
+	if primaryIndex == -1 {
+		return
 	}
 	s.state.Accounts[primaryIndex].IsPrimary = true
 }
@@ -1345,7 +1627,7 @@ func (s *Store) reorderAccountsLocked() {
 		return
 	}
 
-	reordered := make([]CloudflareAccount, 0, len(s.state.Accounts))
+	reordered := make([]StorageAccount, 0, len(s.state.Accounts))
 	for _, account := range s.state.Accounts {
 		if account.IsPrimary {
 			reordered = append(reordered, account)
@@ -1404,7 +1686,7 @@ func (s *Store) assignAccountNamesLocked() {
 	}
 }
 
-func (s *Store) matchPrimaryAccountLocked(remote CloudflareAccount) int {
+func (s *Store) matchPrimaryAccountLocked(remote StorageAccount) int {
 	for index, current := range s.state.Accounts {
 		if current.IsPrimary && sameAccountIdentity(current, remote) {
 			return index
@@ -1419,31 +1701,14 @@ func (s *Store) repointStorageAccountLocked(oldID, newID string) {
 	if oldID == "" || newID == "" || oldID == newID {
 		return
 	}
-	for index := range s.state.Games {
-		if s.state.Games[index].StorageAccountID == oldID {
-			s.state.Games[index].StorageAccountID = newID
-		}
-		if s.state.Games[index].BackupStorageAccountID == oldID {
-			s.state.Games[index].BackupStorageAccountID = newID
-		}
-		for filename, mappedAccountID := range s.state.Games[index].BackupLocations {
-			if mappedAccountID == oldID {
-				s.state.Games[index].BackupLocations[filename] = newID
-			}
-		}
-	}
-	for index := range s.state.Activities {
-		if s.state.Activities[index].AccountID == oldID {
-			s.state.Activities[index].AccountID = newID
-		}
-	}
+	aliases := map[string]string{oldID: newID}
+	s.repointAccountReferencesLocked(aliases)
+	s.rememberAccountAliasesLocked(aliases)
 }
 
-func sameAccountIdentity(left, right CloudflareAccount) bool {
-	return strings.TrimSpace(left.AccountID) != "" &&
-		strings.TrimSpace(left.AccountID) == strings.TrimSpace(right.AccountID) &&
-		strings.TrimSpace(left.D1DatabaseID) != "" &&
-		strings.TrimSpace(left.D1DatabaseID) == strings.TrimSpace(right.D1DatabaseID)
+func sameAccountIdentity(left, right StorageAccount) bool {
+	leftID := strings.TrimSpace(left.ID)
+	return leftID != "" && leftID == strings.TrimSpace(right.ID)
 }
 
 func clearGameLocalPaths(games []Game) {
@@ -1508,17 +1773,20 @@ func normalizeGameCatalogTimestamps(game *Game, fallback time.Time) {
 		game.TagsUpdatedAt,
 		game.SyncConfigUpdatedAt,
 		game.StorageUpdatedAt,
+		game.SteamIntegrationUpdatedAt,
 		game.RuntimeUpdatedAt,
 	)
 }
 
 func applyGameChangeTimestamps(next *Game, current Game, now time.Time) {
 	normalizeGameCatalogTimestamps(&current, current.CatalogUpdatedAt)
+	incomingSteamIntegrationUpdatedAt := next.SteamIntegrationUpdatedAt
 	next.MetadataUpdatedAt = current.MetadataUpdatedAt
 	next.CoverUpdatedAt = current.CoverUpdatedAt
 	next.TagsUpdatedAt = current.TagsUpdatedAt
 	next.SyncConfigUpdatedAt = current.SyncConfigUpdatedAt
 	next.StorageUpdatedAt = current.StorageUpdatedAt
+	next.SteamIntegrationUpdatedAt = current.SteamIntegrationUpdatedAt
 	next.RuntimeUpdatedAt = current.RuntimeUpdatedAt
 
 	if gameMetadataChanged(current, *next) {
@@ -1540,6 +1808,15 @@ func applyGameChangeTimestamps(next *Game, current Game, now time.Time) {
 		!equalBackupRegistry(current.BackupRegistry, next.BackupRegistry) ||
 		!equalLaunchRestoreOverride(current.LaunchRestoreOverride, next.LaunchRestoreOverride) {
 		next.StorageUpdatedAt = now
+	}
+	if strings.TrimSpace(current.SteamAppID) != strings.TrimSpace(next.SteamAppID) ||
+		current.ManagementDisabled != next.ManagementDisabled {
+		if incomingSteamIntegrationUpdatedAt.Before(current.SteamIntegrationUpdatedAt) {
+			next.SteamAppID = current.SteamAppID
+			next.ManagementDisabled = current.ManagementDisabled
+		} else {
+			next.SteamIntegrationUpdatedAt = now
+		}
 	}
 	if runtimeStateChanged(current, *next) {
 		next.RuntimeUpdatedAt = now
@@ -1584,6 +1861,11 @@ func mergeGameFields(local Game, remote Game) Game {
 		merged.LaunchRestoreOverride = cloneLaunchRestoreOverride(remote.LaunchRestoreOverride)
 		merged.StorageUpdatedAt = remote.StorageUpdatedAt
 	}
+	if remote.SteamIntegrationUpdatedAt.After(local.SteamIntegrationUpdatedAt) {
+		merged.SteamAppID = strings.TrimSpace(remote.SteamAppID)
+		merged.ManagementDisabled = remote.ManagementDisabled
+		merged.SteamIntegrationUpdatedAt = remote.SteamIntegrationUpdatedAt
+	}
 	// BackupRegistry 不参与整块 LWW：跨设备并发备份记录必须按 filename 并集合并（M9），
 	// 否则时间戳落后的一方整块被抹除，级联误删对端云端备份
 	merged.BackupRegistry = mergeBackupRegistries(local.BackupRegistry, remote.BackupRegistry)
@@ -1595,6 +1877,7 @@ func mergeGameFields(local Game, remote Game) Game {
 	}
 	merged.InstallPath = localPath
 	merged.SavePath = localSavePath
+	rebaseSyncAnchorForRules(&merged, local)
 	normalizeGameCatalogTimestamps(&merged, maxTimeValue(local.CatalogUpdatedAt, remote.CatalogUpdatedAt))
 	return merged
 }
@@ -1779,6 +2062,7 @@ func cloneBackupRegistry(values []BackupRecord) []BackupRecord {
 		copy[index] = value
 		copy[index].DeletedAt = cloneTimePointer(value.DeletedAt)
 		copy[index].DeleteRetryAt = cloneTimePointer(value.DeleteRetryAt)
+		copy[index].NextRetryAt = cloneTimePointer(value.NextRetryAt)
 	}
 	return copy
 }
@@ -1901,6 +2185,9 @@ func normalizedBackupRegistry(records []BackupRecord) []BackupRecord {
 		record.Status = strings.TrimSpace(record.Status)
 		record.LastError = strings.TrimSpace(record.LastError)
 		record.LastDeleteError = strings.TrimSpace(record.LastDeleteError)
+		if record.NextRetryAt == nil && record.Status == BackupStatusDeleteFailed {
+			record.NextRetryAt = record.DeleteRetryAt
+		}
 		if record.Filename == "" {
 			continue
 		}
@@ -1920,10 +2207,17 @@ func normalizedBackupRegistry(records []BackupRecord) []BackupRecord {
 		}
 		if record.Status != BackupStatusDeleteFailed {
 			record.LastDeleteError = ""
+			record.DeleteRetryAt = nil
+		}
+		if record.Status != BackupStatusUploadFailed && record.Status != BackupStatusDeleteFailed {
+			record.NextRetryAt = nil
+			if record.Status == BackupStatusReady {
+				record.RetryCount = 0
+			}
 		}
 		identity := BackupRecordID(record)
 		if index, ok := seen[identity]; ok {
-			normalized[index] = record
+			normalized[index] = preferBackupRecord(normalized[index], record)
 			continue
 		}
 		seen[identity] = len(normalized)
@@ -1956,7 +2250,7 @@ func backupTypeFromFilename(filename string) string {
 	return "manual"
 }
 
-// GameEditTimestamp 返回游戏的“编辑时间”：四个编辑组时间戳的最大值，刻意不含 Runtime（M6）。
+// GameEditTimestamp 返回游戏的“编辑时间”：各持久化编辑组时间戳的最大值，刻意不含 Runtime（M6）。
 // 墓碑判定一律用它——纯 playtime/会话写入抬高的是 RuntimeUpdatedAt，不应复活已删游戏。
 // 四组全零（旧格式数据）时回退 CatalogUpdatedAt 以兼容历史记录。
 func GameEditTimestamp(game Game) time.Time {
@@ -1966,6 +2260,7 @@ func GameEditTimestamp(game Game) time.Time {
 		game.TagsUpdatedAt,
 		game.SyncConfigUpdatedAt,
 		game.StorageUpdatedAt,
+		game.SteamIntegrationUpdatedAt,
 	)
 	if edit.IsZero() {
 		return game.CatalogUpdatedAt
@@ -1980,7 +2275,7 @@ func catalogGameTime(game Game) time.Time {
 	return time.Time{}
 }
 
-func catalogAccountTime(account CloudflareAccount) time.Time {
+func catalogAccountTime(account StorageAccount) time.Time {
 	if !account.CatalogUpdatedAt.IsZero() {
 		return account.CatalogUpdatedAt
 	}
@@ -2003,11 +2298,22 @@ func tombstoneDeletes(updatedAt time.Time, deletedAt time.Time) bool {
 	return !deletedAt.IsZero() && !updatedAt.After(deletedAt)
 }
 
-func filterDeletedAccounts(accounts []CloudflareAccount, tombstones map[string]time.Time) []CloudflareAccount {
-	next := make([]CloudflareAccount, 0, len(accounts))
+func (s *Store) accountDeletedByTombstoneLocked(account StorageAccount) bool {
+	return tombstoneDeletes(account.CatalogUpdatedAt, s.state.Tombstones.Accounts[account.ID])
+}
+
+func (s *Store) filterDeletedAccountsLocked(accounts []StorageAccount) []StorageAccount {
+	next := make([]StorageAccount, 0, len(accounts))
 	for _, account := range accounts {
-		if tombstoneDeletes(account.CatalogUpdatedAt, tombstones[account.ID]) {
-			continue
+		if s.accountDeletedByTombstoneLocked(account) {
+			if !s.storageAccountReferencedLocked(account.ID) {
+				continue
+			}
+			// Keep only a credential-bearing retirement row so durable local work
+			// can finish. The tombstone remains authoritative for routing and for
+			// every catalog written back to WebDAV.
+			account.IsPrimary = false
+			account.Enabled = false
 		}
 		next = append(next, account)
 	}
@@ -2026,22 +2332,18 @@ func equalStringSlices(left []string, right []string) bool {
 	return true
 }
 
-func accountCatalogChanged(left CloudflareAccount, right CloudflareAccount) bool {
+func accountCatalogChanged(left StorageAccount, right StorageAccount) bool {
 	left.LastVerifiedAt = nil
 	right.LastVerifiedAt = nil
 	left.LastError = ""
 	right.LastError = ""
-	left.UsageWarning = ""
-	right.UsageWarning = ""
 	left.VerificationState = ""
 	right.VerificationState = ""
 	left.CredentialsBackedUp = false
 	right.CredentialsBackedUp = false
-	// UsedBytes/TokenExpiresAt 每次验证必变，属验证结果而非目录配置，一并豁免（M2）
+	// UsedBytes changes during verification and is not catalog configuration.
 	left.UsedBytes = 0
 	right.UsedBytes = 0
-	left.TokenExpiresAt = nil
-	right.TokenExpiresAt = nil
 	left.CatalogUpdatedAt = time.Time{}
 	right.CatalogUpdatedAt = time.Time{}
 	leftContent, _ := json.Marshal(left)

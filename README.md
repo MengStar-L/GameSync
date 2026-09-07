@@ -10,7 +10,7 @@
 
 <p align="center">
   <img alt="Windows" src="https://img.shields.io/badge/Windows-AMD64-0078D4?style=for-the-badge&logo=windows&logoColor=white">
-  <img alt="Cloudflare" src="https://img.shields.io/badge/Cloudflare-D1%20%2B%20R2-F38020?style=for-the-badge&logo=cloudflare&logoColor=white">
+  <img alt="WebDAV" src="https://img.shields.io/badge/Storage-WebDAV-397A58?style=for-the-badge&logo=nextcloud&logoColor=white">
   <img alt="Auto Update" src="https://img.shields.io/badge/Auto%20Update-GitHub%20Release-181717?style=for-the-badge&logo=github">
   <img alt="Release" src="https://img.shields.io/github/v/release/MengStar-L/GameSync?style=for-the-badge&logo=github&label=Release">
 </p>
@@ -99,20 +99,20 @@ GameSync.exe
 
 ## 首次配置
 
-GameSync 使用 Cloudflare D1 保存游戏目录和同步索引，使用 Cloudflare R2 保存真实存档文件、封面和备份。第一次使用前，你需要准备一个 Cloudflare 账号。
+GameSync 使用你自己的 WebDAV 服务器保存游戏目录、同步索引、存档、封面和备份。Nextcloud、坚果云、群晖、NAS 或其他支持 WebDAV 的服务都可以使用。第一次同步前，请准备一个可读写的 WebDAV 账号，推荐使用应用专用密码。服务器还必须支持强 ETag、`If-Match` 与 `If-None-Match` 条件写入；应用会在验证连接时检测这些能力，避免多设备并发覆盖目录。
 
 ### 需要准备的内容
 
-| 需要复制的字段 | 在 GameSync 中的用途 |
+| 需要填写的字段 | 在 GameSync 中的用途 |
 | --- | --- |
-| Account ID | 标识你的 Cloudflare 账号 |
-| API Token | 主账号访问 D1、验证账号、同步目录 |
-| D1 Database ID | 保存游戏列表、同步版本和云端索引 |
-| R2 Bucket | 保存存档对象、封面缓存和备份文件 |
-| R2 Access Key ID | 上传和下载 R2 文件 |
-| R2 Secret Access Key | 上传和下载 R2 文件 |
+| 服务器地址 | WebDAV 服务入口，例如 Nextcloud 的用户 DAV 地址 |
+| 用户名 | WebDAV 登录用户名 |
+| 密码 | WebDAV 密码或应用专用密码 |
+| 根目录 | GameSync 在服务器中使用的目录，默认 `GameSync` |
 
-第一次添加的 Cloudflare 账号会作为主账号。后续你也可以继续添加副账号，把不同游戏放到不同 R2 Bucket 中。
+第一次添加的连接会成为主连接。你可以继续保存其他 WebDAV 连接，并通过“迁移 WebDAV”把目录、存档、备份和封面完整迁移到另一台服务器；迁移校验成功前不会停用原连接。
+
+主连接不能直接删除或改成另一个同步空间。备用连接仍被游戏、封面、同步锚点或历史备份引用时也不能删除；请先完成迁移并清理对应引用。
 
 ### 可选 API Key
 
@@ -133,7 +133,7 @@ GameSync 使用 Cloudflare D1 保存游戏目录和同步索引，使用 Cloudfl
 | 启动文件 | 游戏的 `.exe` 或启动入口 |
 | 存档目录 | 真正需要同步的存档文件夹 |
 | 封面 | 可以选本地图片，也可以用 RAWG / SteamGridDB 搜索 |
-| 同步账号 | 此游戏使用哪个 Cloudflare 存储账号 |
+| 同步连接 | 此游戏使用哪个 WebDAV 连接 |
 | 冲突策略 | 手动选择、本地优先或云端优先 |
 
 保存后，可以先点一次“手动同步”，让云端生成第一份同步记录。之后再在另一台电脑上添加同一个游戏并同步，就能拉取云端存档。
@@ -167,23 +167,23 @@ GameSync 使用 Cloudflare D1 保存游戏目录和同步索引，使用 Cloudfl
 
 GameSync 会尽量避免把敏感内容暴露到不该出现的位置：
 
-- 本地 `state.json` 中的 Cloudflare Token、R2 密钥、RAWG Key、SteamGridDB Key 会进行本机保护。
-- 导出的配置备份不会包含明文密钥。
-- 云端目录不会保存 Cloudflare Token、R2 Secret、本地安装路径或本地封面缓存路径。
+- 本地 `state.json` 中的 WebDAV 密码、RAWG Key、SteamGridDB Key 会使用 Windows 数据保护机制保存。
+- 为了支持完整恢复，手动导出的配置备份会包含连接凭据；请把它当作敏感文件妥善保管，不要上传到公开位置。
+- 云端目录不会保存明文 WebDAV 密码、本地安装路径或本地封面缓存路径。
 - 存档备份恢复前会校验文件哈希，并阻止压缩包内路径逃逸。
 - 同步下载失败时，会尝试回滚本地已替换或已删除的文件。
 
-仍然建议你妥善保管 Cloudflare API Token、R2 Access Key、恢复密码和配置备份文件。
+仍然建议你妥善保管 WebDAV 应用密码、恢复密码和配置备份文件。
 
 ## 常见问题
 
-### 必须使用 Cloudflare 吗？
+### 支持哪些云端存储？
 
-目前是的。GameSync 的云端目录使用 Cloudflare D1，存档文件使用 Cloudflare R2。
+GameSync 只使用 WebDAV。目录索引、存档对象、历史备份和封面都会写入你配置的 WebDAV 根目录。
 
 ### 可以只在本机使用吗？
 
-可以。你可以把它当作游戏库和本地备份工具使用；但云端同步、跨设备恢复和自动同步需要 Cloudflare 配置完整。
+可以。你可以先把它当作游戏库使用；云端同步、跨设备恢复和自动同步需要一个配置完整且可读写的 WebDAV 连接。
 
 ### 为什么提示同步冲突？
 

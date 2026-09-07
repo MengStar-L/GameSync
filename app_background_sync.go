@@ -18,6 +18,7 @@ const (
 )
 
 var errBackgroundSyncBusy = errors.New("sync coordinator is busy")
+var errBackgroundSaveSyncFailed = errors.New("部分存档同步失败")
 
 type backgroundTimer interface {
 	Stop() bool
@@ -119,7 +120,9 @@ func (a *App) requestBackgroundSync(reason string) {
 func (a *App) executeBackgroundSync(reason string) {
 	outcome, err := a.runBackgroundSyncOnce(reason)
 	retrySoon := errors.Is(err, errBackgroundSyncBusy)
-	if err != nil && !retrySoon && !errors.Is(err, errStorageMigrationInProgress) {
+	if errors.Is(err, errBackgroundSaveSyncFailed) {
+		a.emitBackgroundSyncState("failed", err.Error(), outcome.ChangedGameIDs, outcome.ConflictGameIDs)
+	} else if err != nil && !retrySoon && !errors.Is(err, errStorageMigrationInProgress) {
 		if a.store != nil {
 			_ = a.store.MarkCatalogCheckFailed(err.Error())
 			a.emitStateUpdated()
@@ -216,7 +219,13 @@ func (a *App) runBackgroundSyncOnce(_ string) (backgroundSyncOutcome, error) {
 	if err != nil {
 		return backgroundSyncOutcome{}, err
 	}
-	heads, err := loadRemoteManifestHeads(a, catalog, state.Games)
+	managedGames := make([]core.Game, 0, len(state.Games))
+	for _, game := range state.Games {
+		if !game.ManagementDisabled {
+			managedGames = append(managedGames, game)
+		}
+	}
+	heads, err := loadRemoteManifestHeads(a, catalog, managedGames)
 	if err != nil {
 		return backgroundSyncOutcome{}, err
 	}
@@ -268,14 +277,21 @@ func (a *App) runBackgroundSyncOnce(_ string) (backgroundSyncOutcome, error) {
 		return outcome, errors.New(message)
 	}
 	conflictGameIDs := make([]string, 0)
+	var saveFailures []error
 	for _, result := range batch.Saves {
 		if result.Status == "conflict" {
 			conflictGameIDs = append(conflictGameIDs, result.GameID)
+		}
+		if result.Status == "failed" {
+			saveFailures = append(saveFailures, fmt.Errorf("%s: %s", result.GameName, result.Message))
 		}
 	}
 	outcome.ConflictGameIDs = conflictGameIDs
 	a.refreshObservedManifestTokens(catalog, batch.Saves)
 	a.emitStateUpdated()
+	if len(saveFailures) > 0 {
+		return outcome, errors.Join(append([]error{errBackgroundSaveSyncFailed}, saveFailures...)...)
+	}
 	return outcome, nil
 }
 
@@ -285,6 +301,9 @@ func loadRemoteManifestHeads(a *App, catalog core.CatalogStore, games []core.Gam
 	}
 	heads := make([]core.RemoteManifestHead, 0, len(games))
 	for _, game := range games {
+		if game.ManagementDisabled {
+			continue
+		}
 		record, err := catalog.LoadRemoteManifest(a.syncContext(), game.ID)
 		if err != nil {
 			return nil, err
@@ -304,6 +323,10 @@ func loadRemoteManifestHeads(a *App, catalog core.CatalogStore, games []core.Gam
 }
 
 func (a *App) backgroundSyncCandidates(state core.AppState, index *core.DeviceIndexStore, heads []core.RemoteManifestHead) []core.Game {
+	return a.backgroundSyncCandidatesAt(state, index, heads, time.Now())
+}
+
+func (a *App) backgroundSyncCandidatesAt(state core.AppState, index *core.DeviceIndexStore, heads []core.RemoteManifestHead, now time.Time) []core.Game {
 	headByGame := make(map[string]core.RemoteManifestHead, len(heads))
 	for _, head := range heads {
 		if gameID := strings.TrimSpace(head.GameID); gameID != "" {
@@ -312,11 +335,11 @@ func (a *App) backgroundSyncCandidates(state core.AppState, index *core.DeviceIn
 	}
 	candidates := make([]core.Game, 0)
 	for _, game := range state.Games {
-		if !game.Sync.Enabled || strings.TrimSpace(game.SavePath) == "" || (game.LastSync != nil && game.LastSync.Status == "conflict") {
+		if game.ManagementDisabled || !game.Sync.Enabled || strings.TrimSpace(game.SavePath) == "" || (game.LastSync != nil && game.LastSync.Status == "conflict") {
 			continue
 		}
 		indexed, exists := index.Game(game.ID)
-		localChanged := !exists || indexed.ScanState != core.ScanStateClean
+		localChanged := !exists || indexed.ScanState != core.ScanStateClean || fullManifestHashDue(indexed, now)
 		head, remoteExists := headByGame[game.ID]
 		remoteChanged := false
 		if remoteExists {
@@ -331,7 +354,8 @@ func (a *App) backgroundSyncCandidates(state core.AppState, index *core.DeviceIn
 		} else if exists && (indexed.RemoteVersion > 0 || indexed.RemoteManifestToken != "") {
 			remoteChanged = true
 		}
-		if localChanged || remoteChanged {
+		cleanupDue := core.HasDueRemoteCleanups(game.Anchor.PendingRemoteCleanups, now)
+		if localChanged || remoteChanged || cleanupDue {
 			candidates = append(candidates, game)
 		}
 	}
@@ -349,17 +373,31 @@ func (a *App) refreshObservedManifestTokens(catalog core.CatalogStore, results [
 		}
 		return
 	}
-	headByGame := make(map[string]string, len(heads))
+	headByGame := make(map[string]core.RemoteManifestHead, len(heads))
 	for _, head := range heads {
-		headByGame[head.GameID] = head.Token
+		headByGame[head.GameID] = head
 	}
 	index, err := a.ensureDeviceIndex()
 	if err != nil {
 		return
 	}
 	for _, result := range results {
-		if result.Status == "success" || result.Status == "conflict" {
-			_ = index.UpdateRemoteManifestToken(result.GameID, headByGame[result.GameID])
+		if result.Status != "success" {
+			continue
+		}
+		head, exists := headByGame[result.GameID]
+		indexed, indexedExists := index.Game(result.GameID)
+		if !exists || !indexedExists {
+			continue
+		}
+		// A later listing is not evidence that this device applied that version.
+		record, loadErr := catalog.LoadRemoteManifest(a.syncContext(), result.GameID)
+		if loadErr != nil || record.Version != indexed.RemoteVersion || record.Manifest.Hash != indexed.RemoteManifestHash {
+			continue
+		}
+		if (record.Token != "" && record.Token == head.Token) ||
+			(record.Token == "" && head.Version > 0 && head.Version == record.Version) {
+			_ = index.UpdateRemoteManifestToken(result.GameID, head.Token)
 		}
 	}
 }
@@ -428,15 +466,21 @@ func (a *App) checkDeferredBackgroundGames() {
 
 	state := a.store.Snapshot()
 	games := make([]core.Game, 0, len(deferredIDs))
+	managedDeferredIDs := make(map[string]bool, len(deferredIDs))
 	for _, game := range state.Games {
-		if deferredIDs[game.ID] {
+		if deferredIDs[game.ID] && !game.ManagementDisabled {
 			games = append(games, game)
+			managedDeferredIDs[game.ID] = true
 		}
 	}
 	running := a.runningGameIDs(games)
 	exited := false
 	a.backgroundSyncMu.Lock()
 	for gameID := range deferredIDs {
+		if !managedDeferredIDs[gameID] {
+			delete(a.backgroundDeferredGames, gameID)
+			continue
+		}
 		if !running[gameID] {
 			delete(a.backgroundDeferredGames, gameID)
 			exited = true

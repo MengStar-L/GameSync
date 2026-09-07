@@ -3,8 +3,10 @@ package core
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 )
@@ -18,29 +20,25 @@ func TestStoreProtectsSecretsAtRestAndExportsPlaintextBackup(t *testing.T) {
 
 	now := time.Now()
 	secrets := []string{
-		"cf-api-token-secret",
-		"r2-access-key-secret",
-		"r2-secret-access-key-secret",
+		"webdav-password-secret",
 		"rawg-api-key-secret",
 		"steamgriddb-api-key-secret",
 	}
 
 	store.mu.Lock()
-	store.state.Accounts = []CloudflareAccount{{
-		ID:                "account-1",
-		Name:              "Primary",
-		AccountID:         "cloudflare-account",
-		APIToken:          secrets[0],
-		D1DatabaseID:      "d1-db",
-		R2Bucket:          "bucket",
-		R2AccessKeyID:     secrets[1],
-		R2SecretAccessKey: secrets[2],
-		IsPrimary:         true,
-		Enabled:           true,
-		CatalogUpdatedAt:  now,
+	store.state.Accounts = []StorageAccount{{
+		ID:               "account-1",
+		Name:             "Primary",
+		WebdavURL:        "https://dav.example.test",
+		WebdavUsername:   "user",
+		WebdavPassword:   secrets[0],
+		WebdavRoot:       "GameSync",
+		IsPrimary:        true,
+		Enabled:          true,
+		CatalogUpdatedAt: now,
 	}}
-	store.state.Preferences.RawgAPIKey = secrets[3]
-	store.state.Preferences.SteamGridDBAPIKey = secrets[4]
+	store.state.Preferences.RawgAPIKey = secrets[1]
+	store.state.Preferences.SteamGridDBAPIKey = secrets[2]
 	err = store.saveLocked()
 	store.mu.Unlock()
 	if err != nil {
@@ -65,19 +63,13 @@ func TestStoreProtectsSecretsAtRestAndExportsPlaintextBackup(t *testing.T) {
 		t.Fatal(err)
 	}
 	state := reloaded.Snapshot()
-	if got := state.Accounts[0].APIToken; got != secrets[0] {
-		t.Fatalf("api token did not round-trip: %q", got)
+	if got := state.Accounts[0].WebdavPassword; got != secrets[0] {
+		t.Fatalf("WebDAV password did not round-trip: %q", got)
 	}
-	if got := state.Accounts[0].R2AccessKeyID; got != secrets[1] {
-		t.Fatalf("r2 access key did not round-trip: %q", got)
-	}
-	if got := state.Accounts[0].R2SecretAccessKey; got != secrets[2] {
-		t.Fatalf("r2 secret key did not round-trip: %q", got)
-	}
-	if got := state.Preferences.RawgAPIKey; got != secrets[3] {
+	if got := state.Preferences.RawgAPIKey; got != secrets[1] {
 		t.Fatalf("rawg key did not round-trip: %q", got)
 	}
-	if got := state.Preferences.SteamGridDBAPIKey; got != secrets[4] {
+	if got := state.Preferences.SteamGridDBAPIKey; got != secrets[2] {
 		t.Fatalf("steamgriddb key did not round-trip: %q", got)
 	}
 
@@ -95,12 +87,93 @@ func TestStoreProtectsSecretsAtRestAndExportsPlaintextBackup(t *testing.T) {
 		t.Fatal(err)
 	}
 	if backup.FormatVersion != PortableBackupFormatVersion ||
-		backup.State.Accounts[0].APIToken != secrets[0] ||
-		backup.State.Accounts[0].R2AccessKeyID != secrets[1] ||
-		backup.State.Accounts[0].R2SecretAccessKey != secrets[2] ||
-		backup.State.Preferences.RawgAPIKey != secrets[3] ||
-		backup.State.Preferences.SteamGridDBAPIKey != secrets[4] {
+		backup.State.Accounts[0].WebdavPassword != secrets[0] ||
+		backup.State.Preferences.RawgAPIKey != secrets[1] ||
+		backup.State.Preferences.SteamGridDBAPIKey != secrets[2] {
 		t.Fatalf("exported backup did not preserve secrets: %+v", backup.State.Accounts[0])
+	}
+}
+
+func TestStorePreservesWebdavPasswordWhitespace(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	firstPassword := " first secret "
+	first, err := store.UpsertAccount(StorageAccount{
+		WebdavURL: "https://first.example.test", WebdavUsername: "user", WebdavPassword: firstPassword,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.WebdavPassword != firstPassword {
+		t.Fatalf("upserted password = %q, want exact input", first.WebdavPassword)
+	}
+
+	secondPassword := " second secret "
+	second, err := store.SwitchPrimaryStorage(StorageAccount{
+		WebdavURL: "https://second.example.test", WebdavUsername: "user", WebdavPassword: secondPassword,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.WebdavPassword != secondPassword {
+		t.Fatalf("switched password = %q, want exact input", second.WebdavPassword)
+	}
+
+	reloaded, err := NewStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	accounts := reloaded.Snapshot().Accounts
+	passwords := map[string]string{}
+	for _, account := range accounts {
+		passwords[account.ID] = account.WebdavPassword
+	}
+	if passwords[first.ID] != firstPassword || passwords[second.ID] != secondPassword {
+		t.Fatalf("reloaded passwords changed: first=%q second=%q", passwords[first.ID], passwords[second.ID])
+	}
+}
+
+func TestMergeRemoteCatalogAdoptsOnlyDecryptedCredentialRevision(t *testing.T) {
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	local, err := store.UpsertAccount(StorageAccount{
+		Name: "Primary", WebdavURL: "https://dav.example.test", WebdavUsername: "user",
+		WebdavPassword: "old-secret", WebdavRoot: "GameSync", CredentialRevision: "revision-old",
+		CredentialsBackedUp: true, VerificationState: "valid", IsPrimary: true, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	remoteUpdatedAt := local.CatalogUpdatedAt.Add(time.Minute)
+	publicOnly := local
+	publicOnly.WebdavPassword = ""
+	publicOnly.CredentialRevision = "revision-new"
+	publicOnly.CatalogUpdatedAt = remoteUpdatedAt
+	if err := store.MergeRemoteCatalog(RemoteCatalog{Accounts: []StorageAccount{publicOnly}}); err != nil {
+		t.Fatal(err)
+	}
+	afterPublic := store.Snapshot().Accounts[0]
+	if afterPublic.CredentialRevision != "revision-old" || afterPublic.WebdavPassword != "old-secret" {
+		t.Fatalf("public catalog invalidated local credentials: %+v", afterPublic)
+	}
+
+	decrypted := publicOnly
+	decrypted.WebdavPassword = "new-secret"
+	decrypted.CredentialsBackedUp = true
+	decrypted.VerificationState = "pending"
+	decrypted.CatalogUpdatedAt = remoteUpdatedAt.Add(time.Minute)
+	if err := store.MergeRemoteCatalog(RemoteCatalog{Accounts: []StorageAccount{decrypted}}); err != nil {
+		t.Fatal(err)
+	}
+	afterDecrypt := store.Snapshot().Accounts[0]
+	if afterDecrypt.CredentialRevision != "revision-new" || afterDecrypt.WebdavPassword != "new-secret" || !afterDecrypt.CredentialsBackedUp {
+		t.Fatalf("decrypted credential revision was not adopted: %+v", afterDecrypt)
 	}
 }
 
@@ -220,18 +293,89 @@ func TestMergeGameFieldsRemoteZeroRuntimeNeverWins(t *testing.T) {
 func TestGameEditTimestampExcludesRuntime(t *testing.T) {
 	edit := time.Now().Add(-time.Hour)
 	runtime := time.Now()
+	integration := edit.Add(time.Minute)
 	game := Game{
 		MetadataUpdatedAt: edit, TagsUpdatedAt: edit.Add(-time.Minute),
 		SyncConfigUpdatedAt: edit.Add(-2 * time.Minute), StorageUpdatedAt: edit.Add(-3 * time.Minute),
-		RuntimeUpdatedAt: runtime, CatalogUpdatedAt: runtime,
+		SteamIntegrationUpdatedAt: integration,
+		RuntimeUpdatedAt:          runtime, CatalogUpdatedAt: runtime,
 	}
-	if got := GameEditTimestamp(game); !got.Equal(edit) {
-		t.Fatalf("edit timestamp should exclude runtime: got %s want %s", got, edit)
+	if got := GameEditTimestamp(game); !got.Equal(integration) {
+		t.Fatalf("edit timestamp should include Steam integration and exclude runtime: got %s want %s", got, integration)
 	}
 	// 四组全零（旧数据）回退 CatalogUpdatedAt
 	legacy := Game{CatalogUpdatedAt: runtime}
 	if got := GameEditTimestamp(legacy); !got.Equal(runtime) {
 		t.Fatalf("legacy fallback failed: got %s", got)
+	}
+}
+
+func TestMergeGameFieldsSteamIntegrationUsesDedicatedClock(t *testing.T) {
+	local := Game{
+		ID: "game-1", Name: "Local title", SteamAppID: "10",
+		SteamIntegrationUpdatedAt: time.Unix(20, 0),
+		MetadataUpdatedAt:         time.Unix(20, 0),
+		CatalogUpdatedAt:          time.Unix(20, 0),
+	}
+	remote := Game{
+		ID: "game-1", Name: "Remote title", SteamAppID: "20", ManagementDisabled: true,
+		SteamIntegrationUpdatedAt: time.Unix(10, 0),
+		MetadataUpdatedAt:         time.Unix(30, 0),
+		CatalogUpdatedAt:          time.Unix(30, 0),
+	}
+
+	merged := mergeGameFields(local, remote)
+	if merged.SteamAppID != local.SteamAppID || merged.ManagementDisabled {
+		t.Fatalf("newer metadata overwrote Steam integration state: %+v", merged)
+	}
+	if merged.Name != remote.Name {
+		t.Fatalf("newer metadata was not merged independently: %+v", merged)
+	}
+
+	remote.SteamIntegrationUpdatedAt = time.Unix(40, 0)
+	merged = mergeGameFields(local, remote)
+	if merged.SteamAppID != remote.SteamAppID || !merged.ManagementDisabled {
+		t.Fatalf("newer Steam integration state was not merged: %+v", merged)
+	}
+}
+
+func TestApplyGameChangeTimestampsAdvancesOnlySteamIntegrationClock(t *testing.T) {
+	base := time.Unix(20, 0)
+	current := Game{
+		ID: "game-1", Name: "Game", SteamAppID: "10",
+		MetadataUpdatedAt: base, SteamIntegrationUpdatedAt: base, CatalogUpdatedAt: base,
+	}
+	next := current
+	next.ManagementDisabled = true
+	now := time.Unix(40, 0)
+
+	applyGameChangeTimestamps(&next, current, now)
+	if !next.SteamIntegrationUpdatedAt.Equal(now) {
+		t.Fatalf("Steam integration clock = %s, want %s", next.SteamIntegrationUpdatedAt, now)
+	}
+	if !next.MetadataUpdatedAt.Equal(base) {
+		t.Fatalf("Steam-only edit advanced metadata clock: %s", next.MetadataUpdatedAt)
+	}
+	if !next.CatalogUpdatedAt.Equal(now) {
+		t.Fatalf("catalog clock omitted Steam integration edit: %s", next.CatalogUpdatedAt)
+	}
+}
+
+func TestApplyGameChangeTimestampsRejectsStaleSteamIntegrationState(t *testing.T) {
+	current := Game{
+		ID: "game-1", Name: "Game", SteamAppID: "10", ManagementDisabled: true,
+		SteamIntegrationUpdatedAt: time.Unix(40, 0), CatalogUpdatedAt: time.Unix(40, 0),
+	}
+	stale := current
+	stale.ManagementDisabled = false
+	stale.SteamIntegrationUpdatedAt = time.Unix(20, 0)
+
+	applyGameChangeTimestamps(&stale, current, time.Unix(60, 0))
+	if !stale.ManagementDisabled || stale.SteamAppID != current.SteamAppID {
+		t.Fatalf("stale writer reactivated management state: %+v", stale)
+	}
+	if !stale.SteamIntegrationUpdatedAt.Equal(current.SteamIntegrationUpdatedAt) {
+		t.Fatalf("stale writer changed integration clock: %s", stale.SteamIntegrationUpdatedAt)
 	}
 }
 
@@ -243,10 +387,8 @@ func TestSwitchPrimaryStorageAtomicRepoint(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	oldAccount, err := store.UpsertAccount(CloudflareAccount{
-		AccountID: "cf-account", APIToken: "token", D1DatabaseID: "d1",
-		R2Bucket: "bucket", R2AccessKeyID: "key", R2SecretAccessKey: "secret",
-		Enabled: true,
+	oldAccount, err := store.UpsertAccount(StorageAccount{
+		WebdavURL: "https://source.example.test", WebdavUsername: "user", WebdavPassword: "pass", Enabled: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -273,10 +415,19 @@ func TestSwitchPrimaryStorageAtomicRepoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	archived, err := store.UpsertGame(Game{
+		Name: "Archived", ManagementDisabled: true, SteamAppID: "42",
+		StorageAccountID: oldAccount.ID, BackupStorageAccountID: oldAccount.ID,
+		AutoBackupAccountID: oldAccount.ID,
+		Anchor:              SyncAnchor{StorageAccountID: oldAccount.ID, LastRemoteVersion: 2},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	beforeStorageAt := game.StorageUpdatedAt
 
-	newAccount, err := store.SwitchPrimaryStorage(CloudflareAccount{
-		Provider: ProviderWebdav, WebdavURL: "https://dav.example.com/dav",
+	newAccount, err := store.SwitchPrimaryStorage(StorageAccount{
+		WebdavURL:      "https://dav.example.com/dav",
 		WebdavUsername: "user", WebdavPassword: "pass",
 	})
 	if err != nil {
@@ -290,7 +441,7 @@ func TestSwitchPrimaryStorageAtomicRepoint(t *testing.T) {
 	}
 
 	state := store.Snapshot()
-	var oldSaved *CloudflareAccount
+	var oldSaved *StorageAccount
 	for index := range state.Accounts {
 		if state.Accounts[index].ID == oldAccount.ID {
 			oldSaved = &state.Accounts[index]
@@ -306,7 +457,15 @@ func TestSwitchPrimaryStorageAtomicRepoint(t *testing.T) {
 		t.Fatalf("old account CatalogUpdatedAt did not advance")
 	}
 
-	saved := state.Games[0]
+	var saved, savedArchived Game
+	for _, candidate := range state.Games {
+		switch candidate.ID {
+		case game.ID:
+			saved = candidate
+		case archived.ID:
+			savedArchived = candidate
+		}
+	}
 	if saved.StorageAccountID != newAccount.ID ||
 		saved.BackupStorageAccountID != newAccount.ID ||
 		saved.AutoBackupAccountID != newAccount.ID {
@@ -325,8 +484,18 @@ func TestSwitchPrimaryStorageAtomicRepoint(t *testing.T) {
 	if !saved.StorageUpdatedAt.After(beforeStorageAt) {
 		t.Fatalf("game StorageUpdatedAt did not advance")
 	}
+	if savedArchived.StorageAccountID != oldAccount.ID || savedArchived.BackupStorageAccountID != oldAccount.ID || savedArchived.AutoBackupAccountID != oldAccount.ID || savedArchived.Anchor.StorageAccountID != oldAccount.ID || savedArchived.Anchor.LastRemoteVersion != 2 {
+		t.Fatalf("management-disabled game was repointed by legacy storage switch: %+v", savedArchived)
+	}
 	if !state.CatalogSync.Dirty {
 		t.Fatalf("catalog not marked dirty after switch")
+	}
+	beforeRejectedDelete := store.Snapshot()
+	if err := store.DeleteAccount(oldAccount.ID); !errors.Is(err, ErrDeleteReferencedAccount) {
+		t.Fatalf("DeleteAccount(old source) error = %v, want referenced-account error", err)
+	}
+	if !reflect.DeepEqual(store.Snapshot(), beforeRejectedDelete) {
+		t.Fatalf("deleting old source changed state while disabled game still referenced it")
 	}
 }
 
@@ -336,17 +505,15 @@ func TestSwitchPrimaryStorageRejectsIncompleteAccountWithoutSideEffects(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	oldAccount, err := store.UpsertAccount(CloudflareAccount{
-		AccountID: "cf-account", APIToken: "token", D1DatabaseID: "d1",
-		R2Bucket: "bucket", R2AccessKeyID: "key", R2SecretAccessKey: "secret",
-		Enabled: true,
+	oldAccount, err := store.UpsertAccount(StorageAccount{
+		WebdavURL: "https://source.example.test", WebdavUsername: "user", WebdavPassword: "pass", Enabled: true,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	if _, err := store.SwitchPrimaryStorage(CloudflareAccount{
-		Provider: ProviderWebdav, WebdavURL: "https://dav.example.com/dav",
+	if _, err := store.SwitchPrimaryStorage(StorageAccount{
+		WebdavURL: "https://dav.example.com/dav",
 	}); err == nil {
 		t.Fatalf("expected incomplete webdav account to be rejected")
 	}
@@ -365,16 +532,14 @@ func TestSwitchPrimaryStorageReusesExistingAccount(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	oldAccount, err := store.UpsertAccount(CloudflareAccount{
-		AccountID: "cf-account", APIToken: "token", D1DatabaseID: "d1",
-		R2Bucket: "bucket", R2AccessKeyID: "key", R2SecretAccessKey: "secret",
-		Enabled: true,
+	oldAccount, err := store.UpsertAccount(StorageAccount{
+		WebdavURL: "https://source.example.test", WebdavUsername: "user", WebdavPassword: "pass", Enabled: true,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	targetAccount, err := store.UpsertAccount(CloudflareAccount{
-		Provider: ProviderWebdav, WebdavURL: "https://dav.example.com/dav",
+	targetAccount, err := store.UpsertAccount(StorageAccount{
+		WebdavURL:      "https://dav.example.com/dav",
 		WebdavUsername: "user", WebdavPassword: "pass", Enabled: false,
 	})
 	if err != nil {
@@ -485,5 +650,65 @@ func TestMergeBackupRegistriesUsesDeviceAndFilename(t *testing.T) {
 	legacy := BackupRecord{Filename: "legacy.zip"}
 	if got := BackupRecordID(legacy); got != "legacy:legacy.zip" {
 		t.Fatalf("legacy backup identity = %q", got)
+	}
+}
+
+func TestMergeBackupRegistriesKeepsDeletionTombstoneOverStaleReadyRecord(t *testing.T) {
+	created := time.Unix(20, 0)
+	deleted := time.Unix(30, 0)
+	identity := BackupRecord{Filename: "backup.zip", SourceDeviceID: "device-a", CreatedAt: created}
+	tombstone := identity
+	tombstone.DeletedAt = &deleted
+	stale := identity
+	stale.Status = BackupStatusReady
+
+	merged := mergeBackupRegistries([]BackupRecord{tombstone}, []BackupRecord{stale})
+	if len(merged) != 1 || merged[0].DeletedAt == nil || !merged[0].DeletedAt.Equal(deleted) {
+		t.Fatalf("stale ready record resurrected tombstone: %+v", merged)
+	}
+}
+
+func TestNormalizedBackupRegistryKeepsTombstoneRegardlessOfDuplicateOrder(t *testing.T) {
+	deleted := time.Unix(30, 0)
+	ready := BackupRecord{Filename: "backup.zip", SourceDeviceID: "device-a", Status: BackupStatusReady}
+	tombstone := ready
+	tombstone.DeletedAt = &deleted
+
+	for _, records := range [][]BackupRecord{{tombstone, ready}, {ready, tombstone}} {
+		normalized := normalizedBackupRegistry(records)
+		if len(normalized) != 1 || normalized[0].DeletedAt == nil {
+			t.Fatalf("duplicate normalization discarded tombstone: %+v", normalized)
+		}
+	}
+}
+
+func TestBackupRetryMetadataPersistsAcrossStoreReload(t *testing.T) {
+	dataDir := t.TempDir()
+	store, err := NewStore(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nextRetry := time.Unix(1_700_000_000, 0).UTC()
+	record := BackupRecord{
+		Filename: "backup.zip", SourceDeviceID: "device", AccountID: "dav",
+		Status: BackupStatusUploadFailed, RetryCount: 3, NextRetryAt: &nextRetry,
+	}
+	game, err := store.UpsertGame(Game{ID: "game", Name: "Game", BackupRegistry: []BackupRecord{record}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reloaded, err := NewStore(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var persisted BackupRecord
+	for _, candidate := range reloaded.Snapshot().Games {
+		if candidate.ID == game.ID && len(candidate.BackupRegistry) == 1 {
+			persisted = candidate.BackupRegistry[0]
+		}
+	}
+	if persisted.RetryCount != 3 || persisted.NextRetryAt == nil || !persisted.NextRetryAt.Equal(nextRetry) {
+		t.Fatalf("retry metadata did not survive reload: %+v", persisted)
 	}
 }

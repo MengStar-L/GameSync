@@ -1,4 +1,5 @@
 import { gamePathDialogDefault } from "../game-path-defaults.js";
+import { backupPresentation } from "../backup-presentation.js";
 
 // ============================================================
 // views/game.js —— 游戏详情 / 编辑页（整页路由，前缀 .gd-）
@@ -9,6 +10,27 @@ import { gamePathDialogDefault } from "../game-path-defaults.js";
 const errMsg = (e) => e?.message || String(e || "未知错误");
 const evId = (p) => (!p ? "" : typeof p === "string" ? p : p.gameId || p.id || "");
 const dedupe = (arr) => [...new Set((arr || []).filter(Boolean))];
+
+export function applyBackupUploadOutcome(record, outcome) {
+  if (!record || !outcome) return record;
+  if (outcome.status === "succeeded") {
+    return {
+      ...record,
+      status: "ready",
+      cloudExists: true,
+      availability: "available",
+      lastError: "",
+    };
+  }
+  if (outcome.status === "failed") {
+    return {
+      ...record,
+      status: "upload_failed",
+      lastError: outcome.error || "备份上传等待重试",
+    };
+  }
+  return record;
+}
 
 // 从游戏/RAWG 对象读出资料组（字段名与表单 meta 同构，返回全新副本）
 const readMeta = (g) => ({
@@ -107,7 +129,11 @@ export function mount(root, ctx) {
   let disposed = false;
   let backups = null; // null = 尚未加载
   let backupsMsg = "";
+  let backupFailedAccounts = [];
   let backupsLoading = false;
+  let backupsReloadRequested = false;
+  const pendingBackupDeletes = new Set();
+  const backupUploadStates = new Map();
 
   /* ---------------- 通用小工具 ---------------- */
 
@@ -483,7 +509,7 @@ export function mount(root, ctx) {
     accountSel = sel;
     const all = store.select.accounts();
     const enabled = all.filter((a) => a.enabled);
-    sel.append(h("option", { value: "" }, "未选择账号"));
+    sel.append(h("option", { value: "" }, "未选择 WebDAV"));
     for (const a of enabled) sel.append(h("option", { value: a.id }, a.name || a.id));
     if (form.storageAccountId && !enabled.some((a) => a.id === form.storageAccountId)) {
       const raw = all.find((a) => a.id === form.storageAccountId);
@@ -660,7 +686,7 @@ export function mount(root, ctx) {
       h(
         "div",
         { class: "gd-grid-2" },
-        h("div", { class: "field" }, fieldLabel("存档账号"), buildAccountSelect()),
+        h("div", { class: "field" }, fieldLabel("存档连接"), buildAccountSelect()),
         h("div", { class: "field" }, fieldLabel("冲突策略"), conflictSel),
       ),
       h(
@@ -923,11 +949,17 @@ export function mount(root, ctx) {
   bkCreateBtn.addEventListener(
     "click",
     withBusy(bkCreateBtn, async () => {
-      const live = store.select.game(gameId);
       try {
-        const rec = await api.CreateGameBackup(gameId, live?.backupStorageAccountId || "", bkNameInput.value.trim());
+        const rec = await store.actions.createGameBackup(
+          gameId,
+          "manual",
+          bkNameInput.value.trim(),
+        );
         if (backups === null) backups = [];
-        if (rec) backups.unshift(rec);
+        if (rec) {
+          const next = applyBackupUploadOutcome(rec, backupUploadStates.get(rec.id));
+          backups = [next, ...backups.filter((backup) => backup.id !== next.id)];
+        }
         bkNameInput.value = "";
         renderBackups();
         ui.toast("备份已创建", "ok");
@@ -939,6 +971,10 @@ export function mount(root, ctx) {
 
   async function loadBackups() {
     if (notFound || isNew) return;
+    if (backupsLoading) {
+      backupsReloadRequested = true;
+      return;
+    }
     backupsLoading = true;
     if (backups === null) {
       bkList.innerHTML = "";
@@ -946,22 +982,55 @@ export function mount(root, ctx) {
       for (let i = 0; i < 3; i += 1) wrap.append(ui.skeleton("gd-bk-skel"));
       bkList.append(wrap);
     }
-    try {
-      const res = await api.GetGameBackups(gameId);
-      backups = res?.backups || [];
-      backupsMsg = res?.partial ? res?.message || "部分账号的备份列表拉取失败，结果可能不完整" : "";
-    } catch (e) {
-      backups = backups || [];
-      backupsMsg = "";
-      ui.toast(`获取备份列表失败：${errMsg(e)}`, "err");
-    }
+    do {
+      backupsReloadRequested = false;
+      try {
+        const res = await store.actions.getGameBackups(gameId);
+        backups = (res?.backups || []).map((backup) =>
+          applyBackupUploadOutcome(backup, backupUploadStates.get(backup.id)),
+        );
+        backupFailedAccounts = [...(res?.failedAccounts || [])];
+        const partialFallback = backupFailedAccounts.length
+          ? `${backupFailedAccounts.length} 个备份连接暂时无法检查，未知状态的记录仍会保留`
+          : "部分 WebDAV 的备份列表拉取失败，结果可能不完整";
+        backupsMsg = res?.partial ? res?.message || partialFallback : "";
+      } catch (e) {
+        backups = backups || [];
+        backupFailedAccounts = [];
+        backupsMsg = "";
+        ui.toast(`获取备份列表失败：${errMsg(e)}`, "err");
+      }
+    } while (backupsReloadRequested && !disposed);
     backupsLoading = false;
     renderBackups();
   }
 
   function backupRow(b) {
     const label = b.name || b.filename;
+    const presentation = backupPresentation(b);
+    const deletePending =
+      pendingBackupDeletes.has(b.id) || Boolean(b.pendingDelete) || b.status === "pending_delete";
+    const uploadPending = b.status === "pending_upload";
+    const uploadFailed = b.status === "upload_failed";
+    const statusLabel = deletePending
+      ? "删除中"
+      : uploadPending
+        ? "上传中"
+        : uploadFailed
+          ? "等待重试"
+          : presentation.badgeLabel;
+    const statusTone = deletePending || uploadPending
+      ? "info"
+      : uploadFailed
+        ? "warn"
+        : presentation.badgeTone;
     const restoreBtn = h("button", { class: "btn btn-sm" }, iconEl("history"), "恢复");
+    restoreBtn.disabled = deletePending || !presentation.canRestore;
+    restoreBtn.title = deletePending
+      ? "备份删除任务正在处理"
+      : presentation.canRestore
+        ? ""
+        : "本地与云端均未找到该备份文件";
     restoreBtn.addEventListener(
       "click",
       withBusy(restoreBtn, async () => {
@@ -971,36 +1040,62 @@ export function mount(root, ctx) {
         });
         if (!yes) return;
         try {
-		  await api.RestoreGameBackup(gameId, b.id);
+          await store.actions.restoreGameBackup(gameId, b.id);
           ui.toast("已恢复到本地", "ok");
         } catch (e) {
           ui.toast(`恢复失败：${errMsg(e)}`, "err");
         }
       }),
     );
-    const delBtn = h("button", { class: "btn btn-sm btn-danger" }, iconEl("trash"), "删除");
+    const delBtn = h(
+      "button",
+      {
+        class: `btn btn-sm btn-danger${deletePending ? " busy" : ""}`,
+        disabled: deletePending,
+        title: deletePending ? "备份删除任务正在处理" : "",
+      },
+      iconEl(deletePending ? "refresh" : "trash"),
+      deletePending ? "删除中" : presentation.deleteLabel,
+    );
     delBtn.addEventListener(
       "click",
       withBusy(delBtn, async () => {
         const yes = await ui.confirm({
-          message: `确定删除备份「${label}」吗？\n本地与云端副本将一并删除，此操作不可恢复。`,
-          confirmText: "删除",
+          message: presentation.cleanupOnly
+            ? `本地和云端均未找到「${label}」对应的备份文件。是否清理这条失效记录？\n此操作只移除列表记录，且无法恢复。`
+            : `确定删除备份「${label}」吗？\n本地与云端副本将一并删除，此操作不可恢复。`,
+          confirmText: presentation.deleteLabel,
           tone: "danger",
         });
         if (!yes) return;
-        try {
-		  await api.DeleteGameBackup(gameId, b.id);
-		  backups = (backups || []).filter((x) => x.id !== b.id);
+        if (presentation.cleanupOnly) {
+          try {
+            await store.actions.cleanupUnavailableGameBackup(gameId, b.id);
+          } catch (e) {
+            ui.toast(`清理记录失败：${errMsg(e)}`, "err");
+            return;
+          }
+          backups = (backups || []).filter((x) => x.id !== b.id);
           renderBackups();
-          ui.toast("备份已删除", "ok");
+          ui.toast("失效记录已清理", "ok");
+          return;
+        }
+
+        pendingBackupDeletes.add(b.id);
+        renderBackups();
+        try {
+          await store.actions.deleteGameBackup(gameId, b.id);
+          if (pendingBackupDeletes.has(b.id)) ui.toast("删除任务已提交，正在处理", "info");
         } catch (e) {
+          pendingBackupDeletes.delete(b.id);
+          renderBackups();
           ui.toast(`删除备份失败：${errMsg(e)}`, "err");
         }
       }),
     );
     return h(
       "div",
-      { class: "gd-bk-row" },
+      { class: `gd-bk-row is-${presentation.availability}` },
       h(
         "span",
         { class: `badge ${b.type === "manual" ? "ok" : "info"}` },
@@ -1009,10 +1104,17 @@ export function mount(root, ctx) {
       h(
         "div",
         { class: "gd-bk-main" },
-        h("div", { class: "gd-bk-name" }, label),
+        h(
+          "div",
+          { class: "gd-bk-name-line" },
+          h("div", { class: "gd-bk-name" }, label),
+          statusLabel
+            ? h("span", { class: `badge ${statusTone} gd-bk-status` }, statusLabel)
+            : null,
+        ),
         b.name ? h("div", { class: "gd-bk-file" }, b.filename) : null,
       ),
-      h("span", { class: "gd-bk-size" }, fmtBytes(b.size)),
+      h("span", { class: "gd-bk-size" }, presentation.sizeKnown ? fmtBytes(b.size) : "—"),
       h("span", { class: "gd-bk-time" }, fmtTime(b.createdAt)),
       h(
         "span",
@@ -1166,9 +1268,66 @@ export function mount(root, ctx) {
     if (evId(p) === gameId && backups !== null && !backupsLoading) loadBackups();
   });
 
+  function handleBackupUploadOutcome(payload, status) {
+    const backupId = String(payload?.backupId || "").trim();
+    if (disposed || notFound || isNew || evId(payload) !== gameId || !backupId) return;
+    const outcome = { status, error: String(payload?.error || "") };
+    backupUploadStates.set(backupId, outcome);
+    if (backups === null) return;
+    backups = backups.map((backup) =>
+      backup.id === backupId ? applyBackupUploadOutcome(backup, outcome) : backup,
+    );
+    renderBackups();
+    void loadBackups();
+  }
+
+  const offBackupUploadSucceeded = api.onEvent("game:backup_upload_succeeded", (p) => {
+    handleBackupUploadOutcome(p, "succeeded");
+  });
+
+  const offBackupUploadFailed = api.onEvent("game:backup_upload_failed", (p) => {
+    handleBackupUploadOutcome(p, "failed");
+  });
+
+  const offBackupDeleteSucceeded = api.onEvent("game:backup_delete_succeeded", (p) => {
+    const backupId = String(p?.backupId || "").trim();
+    if (disposed || notFound || isNew || evId(p) !== gameId || !backupId) return;
+    pendingBackupDeletes.delete(backupId);
+    if (backups !== null) {
+      backups = backups.filter((backup) => backup.id !== backupId);
+      renderBackups();
+    }
+    ui.toast("备份已删除", "ok");
+  });
+
+  const offBackupDeleteFailed = api.onEvent("game:backup_delete_failed", (p) => {
+    const backupId = String(p?.backupId || "").trim();
+    if (disposed || notFound || isNew || evId(p) !== gameId || !backupId) return;
+    pendingBackupDeletes.delete(backupId);
+    if (backups !== null) {
+      backups = backups.map((backup) =>
+        backup.id === backupId
+          ? {
+              ...backup,
+              pendingDelete: false,
+              status: "delete_failed",
+              lastDeleteError: String(p?.error || ""),
+            }
+          : backup,
+      );
+      renderBackups();
+      loadBackups();
+    }
+    ui.toast(`删除备份失败：${String(p?.error || "未知错误")}`, "err");
+  });
+
   return () => {
     disposed = true;
     offStore();
     offBackupEvt?.();
+    offBackupUploadSucceeded?.();
+    offBackupUploadFailed?.();
+    offBackupDeleteSucceeded?.();
+    offBackupDeleteFailed?.();
   };
 }

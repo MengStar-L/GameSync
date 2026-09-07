@@ -13,13 +13,31 @@ import (
 )
 
 func TestSelectCoverStorageAccountSupportsWebdav(t *testing.T) {
-	account := core.CloudflareAccount{
-		ID: "dav", Provider: core.ProviderWebdav, WebdavURL: "https://dav.example.test",
+	account := core.StorageAccount{
+		ID: "dav", WebdavURL: "https://dav.example.test",
 		WebdavUsername: "u", WebdavPassword: "p", Enabled: true, IsPrimary: true,
 	}
-	selected, ok := selectCoverStorageAccount(core.AppState{Accounts: []core.CloudflareAccount{account}}, core.Game{StorageAccountID: account.ID})
+	selected, ok := selectCoverStorageAccount(core.AppState{Accounts: []core.StorageAccount{account}}, core.Game{StorageAccountID: account.ID})
 	if !ok || selected.ID != account.ID {
 		t.Fatalf("webdav cover account was not selected: %+v, %v", selected, ok)
+	}
+}
+
+func TestSelectCoverStorageAccountDoesNotFallbackFromExplicitUnavailableRoute(t *testing.T) {
+	unavailable := core.StorageAccount{
+		ID: "unavailable", WebdavURL: "https://old.example.test",
+		WebdavUsername: "u", WebdavPassword: "p", Enabled: false,
+	}
+	fallback := core.StorageAccount{
+		ID: "fallback", WebdavURL: "https://new.example.test",
+		WebdavUsername: "u", WebdavPassword: "p", Enabled: true,
+	}
+	selected, ok := selectCoverStorageAccount(
+		core.AppState{Accounts: []core.StorageAccount{unavailable, fallback}},
+		core.Game{StorageAccountID: unavailable.ID},
+	)
+	if ok {
+		t.Fatalf("explicit unavailable cover route fell back to %+v", selected)
 	}
 }
 
@@ -46,14 +64,28 @@ func TestBuildCoverObjectKeyUsesContentHash(t *testing.T) {
 	}
 }
 
+func TestCoverReferencesUseOnlyWebdavScheme(t *testing.T) {
+	reference := makeCoverReference("account", "covers/game/cover.jpg")
+	if !strings.HasPrefix(reference, "gamesynccover://") {
+		t.Fatalf("cover reference = %q", reference)
+	}
+	accountID, objectKey, err := parseCoverReference(reference)
+	if err != nil || accountID != "account" || objectKey != "covers/game/cover.jpg" {
+		t.Fatalf("cover reference account=%q key=%q err=%v", accountID, objectKey, err)
+	}
+	if _, _, err := parseCoverReference("r2cover://account/covers/game/cover.jpg"); err == nil {
+		t.Fatal("removed R2 cover reference scheme was accepted")
+	}
+}
+
 func TestRunSyncBackfillsLegacyCoverToCurrentWebdav(t *testing.T) {
 	dataDir := t.TempDir()
 	store, err := core.NewStore(dataDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	target, err := store.UpsertAccount(core.CloudflareAccount{
-		ID: "webdav", Provider: core.ProviderWebdav, Enabled: true, IsPrimary: true,
+	target, err := store.UpsertAccount(core.StorageAccount{
+		ID: "webdav", Enabled: true, IsPrimary: true,
 		WebdavURL: "https://dav.example.test", WebdavUsername: "user", WebdavPassword: "password", WebdavRoot: "GameSync",
 	})
 	if err != nil {
@@ -77,7 +109,7 @@ func TestRunSyncBackfillsLegacyCoverToCurrentWebdav(t *testing.T) {
 	game, err := store.UpsertGame(core.Game{
 		ID: "game", Name: "Game", SavePath: saveDir, StorageAccountID: target.ID,
 		CoverPath: coverPath, CoverSourceType: coverSourceLocalFile, CoverSource: coverPath, CoverLocalPath: coverCachePath,
-		CoverCloudAccountID: "legacy-r2", CoverCloudKey: "covers/game/cover.jpg",
+		CoverCloudAccountID: "legacy-storage", CoverCloudKey: "covers/game/cover.jpg",
 		Sync: core.SyncConfig{Enabled: true},
 	})
 	if err != nil {
@@ -89,8 +121,8 @@ func TestRunSyncBackfillsLegacyCoverToCurrentWebdav(t *testing.T) {
 	app := NewApp()
 	app.store = store
 	app.baseDir = dataDir
-	app.catalogStoreFn = func(core.CloudflareAccount) (core.CatalogStore, error) { return catalog, nil }
-	app.objectStoreFn = func(context.Context, core.CloudflareAccount) (core.ObjectStore, error) { return objects, nil }
+	app.catalogStoreFn = func(core.StorageAccount) (core.CatalogStore, error) { return catalog, nil }
+	app.objectStoreFn = func(context.Context, core.StorageAccount) (core.ObjectStore, error) { return objects, nil }
 	defer func() {
 		app.catalogSyncMu.Lock()
 		if app.catalogSyncTimer != nil {
@@ -130,8 +162,8 @@ func TestSyncCoverUsesValidatedCacheBeforeLegacyReference(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	account, err := store.UpsertAccount(core.CloudflareAccount{
-		Provider: core.ProviderWebdav, Enabled: true, IsPrimary: true,
+	account, err := store.UpsertAccount(core.StorageAccount{
+		Enabled: true, IsPrimary: true,
 		WebdavURL: "https://dav.example.test", WebdavUsername: "user", WebdavPassword: "password",
 	})
 	if err != nil {
@@ -150,7 +182,7 @@ func TestSyncCoverUsesValidatedCacheBeforeLegacyReference(t *testing.T) {
 		t.Fatal(err)
 	}
 	objectKey := "covers/game/" + hash + ".jpg"
-	legacyReference := makeCoverReference("legacy-r2", objectKey)
+	legacyReference := makeCoverReference("legacy-storage", objectKey)
 	game, err := store.UpsertGame(core.Game{
 		ID: "game", Name: "Game", StorageAccountID: account.ID,
 		CoverPath: legacyReference, CoverSourceType: coverSourceLocalFile, CoverSource: legacyReference,
@@ -165,7 +197,7 @@ func TestSyncCoverUsesValidatedCacheBeforeLegacyReference(t *testing.T) {
 	app.baseDir = dataDir
 	t.Cleanup(app.stopCoverRetries)
 	remoteCalls := 0
-	app.objectStoreFn = func(context.Context, core.CloudflareAccount) (core.ObjectStore, error) {
+	app.objectStoreFn = func(context.Context, core.StorageAccount) (core.ObjectStore, error) {
 		remoteCalls++
 		return nil, errors.New("unexpected remote access")
 	}
@@ -203,8 +235,8 @@ func TestSaveGameSameCoverPathContentChangeUsesNewObjectKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	account, err := store.UpsertAccount(core.CloudflareAccount{
-		ID: "webdav", Provider: core.ProviderWebdav, Enabled: true, IsPrimary: true,
+	account, err := store.UpsertAccount(core.StorageAccount{
+		ID: "webdav", Enabled: true, IsPrimary: true,
 		WebdavURL: "https://dav.example.test", WebdavUsername: "user", WebdavPassword: "password",
 	})
 	if err != nil {
@@ -219,8 +251,8 @@ func TestSaveGameSameCoverPathContentChangeUsesNewObjectKey(t *testing.T) {
 	app := NewApp()
 	app.store = store
 	app.baseDir = dataDir
-	app.catalogStoreFn = func(core.CloudflareAccount) (core.CatalogStore, error) { return catalog, nil }
-	app.objectStoreFn = func(context.Context, core.CloudflareAccount) (core.ObjectStore, error) { return objects, nil }
+	app.catalogStoreFn = func(core.StorageAccount) (core.CatalogStore, error) { return catalog, nil }
+	app.objectStoreFn = func(context.Context, core.StorageAccount) (core.ObjectStore, error) { return objects, nil }
 	t.Cleanup(app.closeSyncTracking)
 
 	firstSnapshot, err := app.SaveGame(core.Game{
@@ -255,8 +287,8 @@ func TestResolveCoverSourceRepairsContentAddressedCacheWithoutRemoteAccess(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	account, err := store.UpsertAccount(core.CloudflareAccount{
-		ID: "primary", Provider: core.ProviderWebdav, Enabled: true, IsPrimary: true,
+	account, err := store.UpsertAccount(core.StorageAccount{
+		ID: "primary", Enabled: true, IsPrimary: true,
 		WebdavURL: "https://unavailable.example.test", WebdavUsername: "user", WebdavPassword: "password",
 	})
 	if err != nil {
@@ -286,7 +318,7 @@ func TestResolveCoverSourceRepairsContentAddressedCacheWithoutRemoteAccess(t *te
 	app := NewApp()
 	app.store = store
 	remoteCalls := 0
-	app.catalogStoreFn = func(core.CloudflareAccount) (core.CatalogStore, error) {
+	app.catalogStoreFn = func(core.StorageAccount) (core.CatalogStore, error) {
 		remoteCalls++
 		return nil, errors.New("injected 502")
 	}
@@ -367,8 +399,8 @@ func TestResolveCoverSourceCopiesLocalOriginalAndWritesMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	account, err := store.UpsertAccount(core.CloudflareAccount{
-		ID: "primary", Provider: core.ProviderWebdav, Enabled: true, IsPrimary: true,
+	account, err := store.UpsertAccount(core.StorageAccount{
+		ID: "primary", Enabled: true, IsPrimary: true,
 		WebdavURL: "https://unavailable.example.test", WebdavUsername: "user", WebdavPassword: "password",
 	})
 	if err != nil {

@@ -75,7 +75,7 @@ func TestBackgroundSyncNoChangesOnlyListsManifestHeads(t *testing.T) {
 		t.Fatal(err)
 	}
 	headCatalog := &headCatalogStore{countingCatalogStore: catalog}
-	app.catalogStoreFn = func(core.CloudflareAccount) (core.CatalogStore, error) { return headCatalog, nil }
+	app.catalogStoreFn = func(core.StorageAccount) (core.CatalogStore, error) { return headCatalog, nil }
 	loadsBefore := catalog.manifestLoadCount(game.ID)
 	putsBefore := objects.putCount
 
@@ -104,6 +104,94 @@ func TestBackgroundSyncNoChangesOnlyListsManifestHeads(t *testing.T) {
 	}
 }
 
+func TestBackgroundSyncCandidatesExcludeManagementDisabledGames(t *testing.T) {
+	app, store, _, _ := newSyncCoordinatorFixture(t)
+	managed := addSyncCoordinatorGame(t, store, "background-managed", "managed")
+	archived := addSyncCoordinatorGame(t, store, "background-archived", "archived")
+	archived.ManagementDisabled = true
+	if _, err := store.UpsertGame(archived); err != nil {
+		t.Fatal(err)
+	}
+	index, err := app.ensureDeviceIndex()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	candidates := app.backgroundSyncCandidates(store.Snapshot(), index, nil)
+	if len(candidates) != 1 || candidates[0].ID != managed.ID {
+		t.Fatalf("background candidates = %+v, want only managed game", candidates)
+	}
+}
+
+func TestBackgroundSyncCandidatesIncludeCleanGameWhenFullHashExpires(t *testing.T) {
+	app, store, _, _ := newSyncCoordinatorFixture(t)
+	game := addSyncCoordinatorGame(t, store, "periodic-verification", "save")
+	index, err := app.ensureDeviceIndex()
+	if err != nil {
+		t.Fatal(err)
+	}
+	configured, err := index.ConfigureGame(game.ID, game.SavePath, game.Sync.IncludePatterns, game.Sync.ExcludePatterns)
+	if err != nil {
+		t.Fatal(err)
+	}
+	committed, err := index.CommitGameSnapshotWithOptions(
+		game.ID, configured.ChangeGeneration, configured.DirtyPaths,
+		0, "", core.SyncManifest{}, core.DeviceIndexCommitOptions{FullHash: true},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if committed.LastFullHashAt.IsZero() {
+		t.Fatal("full-hash commit did not record verification time")
+	}
+
+	justBefore := committed.LastFullHashAt.Add(fullManifestHashInterval - time.Nanosecond)
+	if candidates := app.backgroundSyncCandidatesAt(store.Snapshot(), index, nil, justBefore); len(candidates) != 0 {
+		t.Fatalf("verification selected early: %+v", candidates)
+	}
+	atExpiry := committed.LastFullHashAt.Add(fullManifestHashInterval)
+	candidates := app.backgroundSyncCandidatesAt(store.Snapshot(), index, nil, atExpiry)
+	if len(candidates) != 1 || candidates[0].ID != game.ID {
+		t.Fatalf("expired verification candidates = %+v", candidates)
+	}
+}
+
+func TestBackgroundSyncCandidatesIgnoreUnsafeLegacyCleanup(t *testing.T) {
+	app, store, _, _ := newSyncCoordinatorFixture(t)
+	game := addSyncCoordinatorGame(t, store, "remote-cleanup-retry", "save")
+	index, err := app.ensureDeviceIndex()
+	if err != nil {
+		t.Fatal(err)
+	}
+	configured, err := index.ConfigureGame(game.ID, game.SavePath, game.Sync.IncludePatterns, game.Sync.ExcludePatterns)
+	if err != nil {
+		t.Fatal(err)
+	}
+	committed, err := index.CommitGameSnapshotWithOptions(
+		game.ID, configured.ChangeGeneration, configured.DirtyPaths,
+		0, "", core.SyncManifest{}, core.DeviceIndexCommitOptions{FullHash: true},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := committed.LastFullHashAt.Add(time.Minute)
+	retryAt := now
+	game.Anchor.PendingRemoteCleanups = []core.PendingRemoteCleanup{{
+		SHA256: "old-object", ReplacedAt: now.Add(-time.Hour), Attempts: 1, NextRetryAt: &retryAt,
+	}}
+	if _, err := store.UpsertGame(game); err != nil {
+		t.Fatal(err)
+	}
+
+	if candidates := app.backgroundSyncCandidatesAt(store.Snapshot(), index, nil, now.Add(-time.Nanosecond)); len(candidates) != 0 {
+		t.Fatalf("cleanup retry selected early: %+v", candidates)
+	}
+	candidates := app.backgroundSyncCandidatesAt(store.Snapshot(), index, nil, now)
+	if len(candidates) != 0 {
+		t.Fatalf("unsafe legacy cleanup scheduled a sync: %+v", candidates)
+	}
+}
+
 func TestBackgroundSyncForcesManualConflictAndDoesNotRepeat(t *testing.T) {
 	app, store, catalog, objects := newSyncCoordinatorFixture(t)
 	game := addSyncCoordinatorGame(t, store, "background-conflict", "baseline")
@@ -111,7 +199,7 @@ func TestBackgroundSyncForcesManualConflictAndDoesNotRepeat(t *testing.T) {
 		t.Fatal(err)
 	}
 	headCatalog := &headCatalogStore{countingCatalogStore: catalog}
-	app.catalogStoreFn = func(core.CloudflareAccount) (core.CatalogStore, error) { return headCatalog, nil }
+	app.catalogStoreFn = func(core.StorageAccount) (core.CatalogStore, error) { return headCatalog, nil }
 	prefs := store.Snapshot().Preferences
 	prefs.ConflictPolicy = "local"
 	if err := store.SavePreferences(prefs); err != nil {
@@ -181,7 +269,7 @@ func TestBackgroundSyncDownloadsRemoteOnlyChange(t *testing.T) {
 		t.Fatal(err)
 	}
 	headCatalog := &headCatalogStore{countingCatalogStore: catalog}
-	app.catalogStoreFn = func(core.CloudflareAccount) (core.CatalogStore, error) { return headCatalog, nil }
+	app.catalogStoreFn = func(core.StorageAccount) (core.CatalogStore, error) { return headCatalog, nil }
 	if _, err := app.runBackgroundSyncOnce("establish token"); err != nil {
 		t.Fatal(err)
 	}
@@ -223,7 +311,7 @@ func TestBackgroundSyncUploadsLocalOnlyChange(t *testing.T) {
 		t.Fatal(err)
 	}
 	headCatalog := &headCatalogStore{countingCatalogStore: catalog}
-	app.catalogStoreFn = func(core.CloudflareAccount) (core.CatalogStore, error) { return headCatalog, nil }
+	app.catalogStoreFn = func(core.StorageAccount) (core.CatalogStore, error) { return headCatalog, nil }
 	if _, err := app.runBackgroundSyncOnce("establish token"); err != nil {
 		t.Fatal(err)
 	}
@@ -261,7 +349,7 @@ func TestBackgroundSyncPullsRemoteCatalogChanges(t *testing.T) {
 		t.Fatal(err)
 	}
 	headCatalog := &headCatalogStore{countingCatalogStore: catalog}
-	app.catalogStoreFn = func(core.CloudflareAccount) (core.CatalogStore, error) { return headCatalog, nil }
+	app.catalogStoreFn = func(core.StorageAccount) (core.CatalogStore, error) { return headCatalog, nil }
 	if _, err := app.runBackgroundSyncOnce("establish token"); err != nil {
 		t.Fatal(err)
 	}
@@ -291,7 +379,7 @@ func TestBackgroundSyncOfflinePreservesLocalAndRecovers(t *testing.T) {
 		t.Fatal(err)
 	}
 	headCatalog := &headCatalogStore{countingCatalogStore: catalog, headErr: errors.New("injected offline")}
-	app.catalogStoreFn = func(core.CloudflareAccount) (core.CatalogStore, error) { return headCatalog, nil }
+	app.catalogStoreFn = func(core.StorageAccount) (core.CatalogStore, error) { return headCatalog, nil }
 	if _, err := app.runBackgroundSyncOnce("test"); err == nil {
 		t.Fatal("offline manifest check succeeded")
 	}
@@ -463,7 +551,7 @@ func TestBackgroundSyncSkipsRunningGame(t *testing.T) {
 		t.Fatal(err)
 	}
 	headCatalog := &headCatalogStore{countingCatalogStore: catalog}
-	app.catalogStoreFn = func(core.CloudflareAccount) (core.CatalogStore, error) { return headCatalog, nil }
+	app.catalogStoreFn = func(core.StorageAccount) (core.CatalogStore, error) { return headCatalog, nil }
 	index, err := app.ensureDeviceIndex()
 	if err != nil {
 		t.Fatal(err)

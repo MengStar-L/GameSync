@@ -1,35 +1,33 @@
 // ============================================================
-// views/accounts.js —— 云账号票券墙（前缀 .acc-）
+// views/accounts.js —— WebDAV 连接票券墙（前缀 .acc-）
 // 票券卡（撕票齿孔分隔线）+ 右侧抽屉编辑表单。
-// 第一个账号为主账号（D1 索引中心），其余为存储副账号。
 // ============================================================
 
-const QUOTA_BYTES = 10 * 2 ** 30; // R2 免费额度 10GB
+import { createCustomSelect } from "../custom-select.js";
+import {
+  createMigrationViewController,
+  reconcileKeyedChildren,
+} from "../accounts-view-state.js";
+import {
+  firstMissingWebdavField,
+  sameWebdavNamespace,
+  webdavAccountPayload,
+  webdavMigrationCandidates,
+  webdavMigrationNeedsRecoveryPassword,
+  webdavMigrationPresentation,
+} from "../webdav-storage.js";
 
 export function mount(root, ctx) {
   const { store, ui, api } = ctx;
   const { h, icon, iconEl, fmtTime, fmtBytes, toast } = ui;
 
   const verifying = new Set(); // 验证中的账号 id
-  const toggling = new Set(); // 开关保存中的账号 id
   let activeDrawer = null;
-  let disposed = false;
+  const lifetime = createMigrationViewController({ confirm: ui.confirm });
 
   /* ---------------- 工具 ---------------- */
 
   const errMsg = (e) => e?.message || String(e || "未知错误");
-
-  function maskId(value) {
-    const s = String(value || "");
-    if (!s) return "未填写";
-    if (s.length <= 12) return s;
-    return `${s.slice(0, 8)}…${s.slice(-4)}`;
-  }
-
-  // provider 为空一律按 cloudflare 处理（历史数据兼容）
-  const isWebdav = (acc) => (acc?.provider || "cloudflare") === "webdav";
-
-  const providerLabel = (provider) => (provider === "webdav" ? "WebDAV" : "Cloudflare R2");
 
   function webdavHost(url) {
     const s = String(url || "");
@@ -41,8 +39,8 @@ export function mount(root, ctx) {
     }
   }
 
-  const isValid = (acc) => acc.verificationState === "valid" && !acc.lastError;
-  const isInvalid = (acc) => acc.verificationState === "invalid" || Boolean(acc.lastError);
+  const isValid = (acc) => acc.verificationState === "valid";
+  const isInvalid = (acc) => acc.verificationState === "invalid";
 
   function verifyBadge(acc) {
     if (verifying.has(acc.id)) {
@@ -60,42 +58,20 @@ export function mount(root, ctx) {
     verifying.add(acc.id);
     render();
     try {
-      await store.actions.verifyAccount(acc.id);
+      const verified = await lifetime.wait(store.actions.verifyAccount(acc.id));
+      if (!verified.active) return;
       const next = store.select.accounts().find((a) => a.id === acc.id);
       if (next) {
-        if (isValid(next)) toast(`「${next.name}」验证通过`, "ok");
+        const recoveryError = next.isPrimary ? store.select.recoveryStatus()?.lastRecoveryError : "";
+        if (isValid(next) && recoveryError) toast(`连接验证通过，但目录恢复失败：${recoveryError}`, "warn");
+        else if (isValid(next)) toast(`「${next.name}」验证通过`, "ok");
         else toast(next.lastError || `「${next.name}」验证失败`, "err");
       }
     } catch (e) {
-      toast(`验证失败：${errMsg(e)}`, "err");
+      if (lifetime.isActive()) toast(`验证失败：${errMsg(e)}`, "err");
     } finally {
       verifying.delete(acc.id);
-      if (!disposed) render();
-    }
-  }
-
-  async function onToggle(acc, enabled, input) {
-    if (toggling.has(acc.id)) {
-      input.checked = Boolean(acc.enabled);
-      return;
-    }
-    toggling.add(acc.id);
-    input.disabled = true;
-    try {
-      // 脏字段提交：以保存时 store 里的最新账号为底、仅覆盖 enabled，
-      // 避免渲染时快照回滚他机对其它字段的改动
-      const latest = store.select.accounts().find((a) => a.id === acc.id);
-      if (!latest) {
-        toast("该账号已在其他设备被删除", "err");
-        return;
-      }
-      await store.actions.saveAccount({ ...latest, enabled });
-      toast(enabled ? `「${acc.name}」已启用` : `「${acc.name}」已停用`, enabled ? "ok" : "info");
-    } catch (e) {
-      toast(`保存失败：${errMsg(e)}`, "err");
-    } finally {
-      toggling.delete(acc.id);
-      if (!disposed) render();
+      if (lifetime.isActive()) render();
     }
   }
 
@@ -156,45 +132,6 @@ export function mount(root, ctx) {
     return { textInput, secretInput, field };
   }
 
-  // Cloudflare 字段组（primaryForm 决定是否含 API Token 与 D1 Database ID）
-  function buildCfFields({ field, textInput, secretInput }, acc, primaryForm) {
-    const group = h("div", { class: "acc-fgroup" });
-    group.append(
-      field(
-        "Account ID",
-        true,
-        textInput("accountId", acc?.accountId, "Cloudflare Account ID", true),
-        "Cloudflare 仪表盘右侧的 32 位账户标识",
-      ),
-    );
-    if (primaryForm) {
-      group.append(
-        field(
-          "API Token",
-          true,
-          secretInput("apiToken", acc?.apiToken, "具备 D1 与 R2 编辑权限的 API Token"),
-          "主账号用它维护 D1 目录索引",
-        ),
-      );
-    }
-    group.append(field("R2 Bucket", true, textInput("r2Bucket", acc?.r2Bucket, "例如 gamesync-saves", true)));
-    if (primaryForm) {
-      group.append(
-        field(
-          "D1 Database ID",
-          true,
-          textInput("d1DatabaseId", acc?.d1DatabaseId, "D1 数据库 UUID", true),
-          "承载目录索引的 D1 数据库",
-        ),
-      );
-    }
-    group.append(
-      field("R2 Access Key ID", true, textInput("r2AccessKeyId", acc?.r2AccessKeyId, "R2 API 令牌的 Access Key ID", true)),
-      field("R2 Secret Access Key", true, secretInput("r2SecretAccessKey", acc?.r2SecretAccessKey, "R2 API 令牌的 Secret Access Key")),
-    );
-    return group;
-  }
-
   // WebDAV 字段组（服务器地址/用户名/密码必填，根目录选填）
   function buildWdFields({ field, textInput, secretInput }, acc) {
     const group = h("div", { class: "acc-fgroup" });
@@ -217,41 +154,14 @@ export function mount(root, ctx) {
     return group;
   }
 
-  // 必填校验清单（抽屉与切换对话框同一套）
-  const requiredFieldsFor = (provider, primaryForm) =>
-    provider === "webdav"
-      ? [
-          ["webdavUrl", "服务器地址"],
-          ["webdavUsername", "用户名"],
-          ["webdavPassword", "密码"],
-        ]
-      : [
-          ["accountId", "Account ID"],
-          ...(primaryForm ? [["apiToken", "API Token"]] : []),
-          ["r2Bucket", "R2 Bucket"],
-          ...(primaryForm ? [["d1DatabaseId", "D1 Database ID"]] : []),
-          ["r2AccessKeyId", "R2 Access Key ID"],
-          ["r2SecretAccessKey", "R2 Secret Access Key"],
-        ];
-
   /* ---------------- 抽屉表单（新建/编辑共用） ---------------- */
 
-  function openForm(acc, presetProvider) {
+  function openForm(acc) {
     if (activeDrawer) return;
     const isNew = !acc;
-    // 主账号表单：编辑看 isPrimary；新建看当前是否还没有任何账号
-    const primaryForm = acc ? Boolean(acc.isPrimary) : store.select.accounts().length === 0;
-    // 存储方式：编辑固定为账号自身；新建可用分段切换（welcome 传参预选）
-    let provider = acc
-      ? isWebdav(acc)
-        ? "webdav"
-        : "cloudflare"
-      : presetProvider === "webdav"
-        ? "webdav"
-        : "cloudflare";
 
     activeDrawer = ui.drawer({
-      title: isNew ? "添加账号" : `编辑「${acc.name}」`,
+      title: isNew ? "添加 WebDAV 连接" : `编辑「${acc.name}」`,
       width: 560,
       onClose: () => {
         activeDrawer = null;
@@ -263,90 +173,34 @@ export function mount(root, ctx) {
         const dirty = new Set();
         const controls = formControls(refs, dirty);
 
-        // 说明横幅与角色小字随 provider 切换，文本节点复用
-        const bannerFor = () =>
-          provider === "webdav"
-            ? "WebDAV 主同步空间会把目录索引与存档对象都存进服务器上的指定目录，建议使用应用专用密码。"
-            : primaryForm
-              ? "主账号除 R2 凭据外，还需要 API Token 与 D1 Database ID，用于承载游戏目录索引。"
-              : "副账号只需填写 R2 凭据，作为纯存储节点接入。";
-        const roleSubFor = () =>
-          provider === "webdav"
-            ? "主同步空间 · WebDAV"
-            : primaryForm
-              ? "主账号 · D1 索引中心"
-              : "副账号 · 存储节点";
-        const bannerText = h("span", {}, bannerFor());
-        const roleSub = h("div", { class: "acc-form-role-sub" }, roleSubFor());
-
-        // 新建时的 provider 分段选择；编辑时只读展示徽章
-        let segButtons = null;
-        if (isNew) {
-          const segItem = (value, label) =>
-            h(
-              "button",
-              { type: "button", class: `seg-item${provider === value ? " active" : ""}`, onClick: () => setProvider(value) },
-              label,
-            );
-          segButtons = { cloudflare: segItem("cloudflare", "Cloudflare"), webdav: segItem("webdav", "WebDAV") };
-          body.append(
-            h(
-              "div",
-              { class: "field acc-provider-field" },
-              h("span", { class: "field-label" }, "存储方式"),
-              h("div", { class: "seg acc-provider-seg" }, segButtons.cloudflare, segButtons.webdav),
-            ),
-          );
-        }
-
         // 说明横幅 + 角色只读提示（账号名与主副角色由后端自动分配）
         body.append(
-          h("div", { class: "acc-banner info acc-banner-form" }, iconEl("info"), bannerText),
+          h(
+            "div",
+            { class: "acc-banner info acc-banner-form" },
+            iconEl("info"),
+            h("span", {}, "目录、清单、存档、历史备份与封面都会写入此 WebDAV 连接的指定根目录。"),
+          ),
           h(
             "div",
             { class: "acc-form-role" },
-            iconEl(primaryForm ? "database" : "hardDrive"),
+            iconEl(acc?.isPrimary ? "cloud" : "hardDrive"),
             h(
               "div",
               {},
-              h("div", { class: "acc-form-role-name" }, acc ? acc.name : "账号名将由系统自动分配"),
-              roleSub,
+              h("div", { class: "acc-form-role-name" }, acc ? acc.name : "连接名称将由系统自动分配"),
+              h(
+                "div",
+                { class: "acc-form-role-sub" },
+                acc?.isPrimary ? "当前主连接" : isNew ? "保存后可在迁移流程中选为目标" : "已保存的备用连接",
+              ),
             ),
-            isNew
-              ? null
-              : h("span", { class: `badge ${provider === "webdav" ? "info" : "mute"}` }, provider === "webdav" ? "WebDAV" : "Cloudflare"),
+            h("span", { class: "badge info" }, "WebDAV"),
           ),
         );
 
-        // 两组字段同时构建、按 provider 显隐，切换不丢已填内容
-        const cfFields = buildCfFields(controls, acc, primaryForm);
-        const wdFields = buildWdFields(controls, acc);
-
-        function syncProviderUI() {
-          segButtons?.cloudflare.classList.toggle("active", provider === "cloudflare");
-          segButtons?.webdav.classList.toggle("active", provider === "webdav");
-          cfFields.classList.toggle("acc-fgroup-off", provider !== "cloudflare");
-          wdFields.classList.toggle("acc-fgroup-off", provider !== "webdav");
-          bannerText.textContent = bannerFor();
-          roleSub.textContent = roleSubFor();
-        }
-
-        function setProvider(next) {
-          if (provider === next) return;
-          provider = next;
-          syncProviderUI();
-        }
-
         const form = h("div", { class: "acc-form" });
-        form.append(cfFields, wdFields);
-        syncProviderUI();
-
-        const enabledInput = h("input", {
-          type: "checkbox",
-          checked: isNew ? true : Boolean(acc.enabled),
-          onChange: () => dirty.add("enabled"),
-        });
-        form.append(h("label", { class: "check acc-form-check" }, enabledInput, h("span", {}, "启用该账号")));
+        form.append(buildWdFields(controls, acc));
 
         const saveBtn = h("button", { class: "btn btn-primary", html: `${icon("check")}<span>保存</span>` });
         saveBtn.addEventListener("click", async () => {
@@ -361,40 +215,29 @@ export function mount(root, ctx) {
             toast("没有修改", "info");
             return;
           }
-          // 新建：全部字段提交；编辑：最新账号展开 + 仅脏字段覆盖（只提交当前 provider 的字段组）
-          const editableKeys =
-            provider === "webdav"
-              ? ["webdavUrl", "webdavUsername", "webdavPassword", "webdavRoot"]
-              : [
-                  "accountId",
-                  "r2Bucket",
-                  "r2AccessKeyId",
-                  "r2SecretAccessKey",
-                  ...(primaryForm ? ["apiToken", "d1DatabaseId"] : []),
-                ];
-          const payload = isNew ? { provider, apiToken: "", d1DatabaseId: "" } : { ...latest };
-          for (const key of editableKeys) {
-            if (isNew || dirty.has(key)) payload[key] = refs[key].value.trim();
+          const patch = {};
+          for (const key of ["webdavUrl", "webdavUsername", "webdavPassword", "webdavRoot"]) {
+            if (isNew || dirty.has(key)) patch[key] = refs[key].value;
           }
-          if (isNew || dirty.has("enabled")) payload.enabled = enabledInput.checked;
-          // webdav 根目录留空时落默认值，与后端约定一致
-          if (provider === "webdav" && !String(payload.webdavRoot || "").trim()) payload.webdavRoot = "GameSync";
-          const required = requiredFieldsFor(provider, primaryForm);
-          // 校验合并后的提交值：非脏字段以 store 最新值为准，而非输入框快照
-          for (const [key, label] of required) {
-            if (!String(payload[key] || "").trim()) {
-              toast(`请填写 ${label}`, "warn");
-              refs[key]?.focus();
-              return;
-            }
+          const payload = webdavAccountPayload(latest || {}, patch);
+          const missing = firstMissingWebdavField(payload);
+          if (missing) {
+            const [key, label] = missing;
+            toast(`请填写 ${label}`, "warn");
+            refs[key]?.focus();
+            return;
           }
           saveBtn.classList.add("busy");
           saveBtn.innerHTML = `${icon("refresh")}<span>保存中…</span>`;
           try {
-            await store.actions.saveAccount(payload);
-            toast(isNew ? "账号已添加，建议点击「验证」检查连通性" : "账号已保存", "ok");
+            const saved = await lifetime.wait(store.actions.saveAccount(payload));
+            if (!saved.active) return;
+            const recoveryError = store.select.recoveryStatus()?.lastRecoveryError || "";
+            if (recoveryError) toast(`连接已验证并保存，但目录恢复失败：${recoveryError}`, "warn");
+            else toast(isNew ? "WebDAV 连接已验证并添加" : "WebDAV 连接已验证并保存", "ok");
             close();
           } catch (e) {
+            if (!lifetime.isActive()) return;
             toast(`保存失败：${errMsg(e)}`, "err");
             saveBtn.classList.remove("busy");
             saveBtn.innerHTML = `${icon("check")}<span>保存</span>`;
@@ -414,12 +257,10 @@ export function mount(root, ctx) {
     });
   }
 
-  /* ---------------- 存储方式切换 ---------------- */
+  /* ---------------- WebDAV 迁移 ---------------- */
 
   let switchFlowBusy = false; // 确认/预同步阶段防重入
   let activeSwitchDialog = null; // 凭据或进度对话框（同一时间至多一个）
-
-  const needsRecoveryPassword = (value) => String(value || "").includes("恢复密码");
 
   function promptRecoveryPassword() {
     return new Promise((resolve) => {
@@ -457,7 +298,11 @@ export function mount(root, ctx) {
             saveBtn.disabled = true;
             errBanner.classList.remove("show");
             try {
-              await store.actions.setRecoveryPassword(password);
+              const saved = await lifetime.wait(store.actions.setRecoveryPassword(password));
+              if (!saved.active) {
+                settle(false, close);
+                return;
+              }
               toast("恢复密码已设置", "ok");
               settle(true, close);
             } catch (e) {
@@ -497,85 +342,57 @@ export function mount(root, ctx) {
   }
 
   async function prepareSwitch(request) {
-    if (switchFlowBusy || disposed) return;
+    if (switchFlowBusy || !lifetime.isActive()) return;
     switchFlowBusy = true;
     try {
-      const confirmed = await ui.confirm({
-        message: "切换前将先同步当前连接。目标连接验证成功后，旧连接会停用但保留，是否继续？",
-        confirmText: "同步并切换",
+      const confirmedResult = await lifetime.wait(ui.confirm({
+        message: "迁移前将先同步当前 WebDAV。目标连接完整校验通过后，旧连接会停用但保留，是否继续？",
+        confirmText: "同步并迁移",
         cancelText: "取消",
-      });
-      if (!confirmed || disposed) return;
+      }));
+      if (!confirmedResult.active || !confirmedResult.value) return;
 
-      const summary = await store.actions.syncAll();
-      if (summary.busy || disposed) return;
+      const summaryResult = await lifetime.wait(store.actions.syncAll());
+      if (!summaryResult.active) return;
+      const summary = summaryResult.value;
+      if (summary.busy) return;
       let useLocalData = false;
       if (summary.incomplete.length) {
         const names = summary.incomplete.map((result) => `「${result.gameName}」`).join("、");
-        const useLocal = await ui.confirm({
-          message: `以下游戏未完成同步：${names}。是否使用当前本地数据继续切换？`,
+        const useLocalResult = await lifetime.wait(ui.confirm({
+          message: `以下游戏未完成同步：${names}。是否使用当前本地数据继续迁移？`,
           confirmText: "使用本地数据",
-          cancelText: "取消切换",
-        });
-        if (!useLocal || disposed) return;
+          cancelText: "取消迁移",
+        }));
+        if (!useLocalResult.active || !useLocalResult.value) return;
         useLocalData = true;
       }
-      runSwitch({ ...request, useLocalData });
+      runSwitch(() => store.actions.switchStorage({ ...request, useLocalData }));
     } finally {
       switchFlowBusy = false;
     }
   }
 
-  // 目标 provider 固定为当前方式的另一种；已有账号优先复用，也可新建连接。
   function openSwitchDialog() {
     if (activeSwitchDialog) return;
     const current = store.select.accounts().find((a) => a.isPrimary);
-    const targetProvider = current && isWebdav(current) ? "cloudflare" : "webdav";
-    const candidates = store.select
-      .accounts()
-      .filter(
-        (account) =>
-          account.id !== current?.id && (isWebdav(account) ? "webdav" : "cloudflare") === targetProvider,
-      );
+    const candidates = webdavMigrationCandidates(store.select.accounts(), current, store.select.tombstones());
     let selection = candidates.length === 1 ? candidates[0].id : candidates.length ? "" : "new";
+    let targetControl = null;
 
     activeSwitchDialog = ui.dialog({
-      title: "切换存储方式",
+      title: "迁移 WebDAV",
       width: 560,
       onClose: () => {
+        targetControl?.destroy();
         activeSwitchDialog = null;
       },
       render(body, close) {
         const refs = {};
         const controls = formControls(refs, new Set());
 
-        const targetSelect = h("select", {
-          class: "input acc-switch-select",
-          "aria-label": "目标连接",
-          onChange: (event) => {
-            selection = event.target.value;
-            syncSelectionUI();
-          },
-        });
-        if (candidates.length > 1) {
-          targetSelect.append(h("option", { value: "", disabled: true }, "请选择连接"));
-        }
-        for (const account of candidates) {
-          const detail = isWebdav(account) ? webdavHost(account.webdavUrl) : maskId(account.accountId);
-          targetSelect.append(
-            h(
-              "option",
-              { value: account.id },
-              `${account.name} · ${detail}${account.enabled ? "" : "（已停用）"}`,
-            ),
-          );
-        }
-        targetSelect.append(h("option", { value: "new" }, `添加新的 ${providerLabel(targetProvider)} 连接`));
-        targetSelect.value = selection;
-
         const bannerText = h("span");
-        const newFields =
-          targetProvider === "webdav" ? buildWdFields(controls, null) : buildCfFields(controls, null, true);
+        const newFields = buildWdFields(controls, null);
         const form = h("div", { class: "acc-form acc-switch-new-fields" }, newFields);
 
         function syncSelectionUI() {
@@ -585,34 +402,60 @@ export function mount(root, ctx) {
             bannerText.textContent = "请选择要复用的连接，或添加一个新连接。";
           } else {
             bannerText.textContent = adding
-              ? `填写新的 ${providerLabel(targetProvider)} 连接。验证成功后才会保存并切换。`
-              : "将复用该账号已保存的连接信息。旧连接会停用但保留，可在以后直接切回。";
+              ? "填写新的 WebDAV 连接。验证与完整迁移成功后才会保存为主连接。"
+              : "将复用该 WebDAV 已保存的连接信息。旧连接会停用但保留，可在以后迁回。";
           }
         }
 
-        const goBtn = h("button", { class: "btn btn-primary", html: `${icon("refresh")}<span>开始切换</span>` });
+        const targetOptions = [
+          ...candidates.map((account) => [
+            account.id,
+            `${account.name} · ${webdavHost(account.webdavUrl)}${account.enabled ? "" : "（已停用）"}`,
+          ]),
+          ["new", "添加新的 WebDAV 连接"],
+        ];
+        targetControl = createCustomSelect({
+          h,
+          icon,
+          label: "目标 WebDAV 连接",
+          options: targetOptions,
+          value: selection,
+          placeholder: candidates.length > 1 ? "请选择连接" : "",
+          onChange: (value) => {
+            selection = value;
+            syncSelectionUI();
+          },
+        });
+        targetControl.root.classList.add("acc-switch-select");
+
+        const goBtn = h("button", { class: "btn btn-primary", html: `${icon("refresh")}<span>开始迁移</span>` });
         goBtn.addEventListener("click", () => {
           if (!selection) {
             toast("请选择目标连接", "warn");
-            targetSelect.focus();
+            targetControl.trigger.focus();
             return;
           }
 
           let request;
           if (selection === "new") {
-            const account = { provider: targetProvider, apiToken: "", d1DatabaseId: "", enabled: true };
-            const keys =
-              targetProvider === "webdav"
-                ? ["webdavUrl", "webdavUsername", "webdavPassword", "webdavRoot"]
-                : ["accountId", "apiToken", "r2Bucket", "d1DatabaseId", "r2AccessKeyId", "r2SecretAccessKey"];
-            for (const key of keys) account[key] = refs[key].value.trim();
-            if (targetProvider === "webdav" && !account.webdavRoot) account.webdavRoot = "GameSync";
-            for (const [key, label] of requiredFieldsFor(targetProvider, true)) {
-              if (!String(account[key] || "").trim()) {
-                toast(`请填写 ${label}`, "warn");
-                refs[key]?.focus();
-                return;
-              }
+            const account = webdavAccountPayload({}, {
+              webdavUrl: refs.webdavUrl.value,
+              webdavUsername: refs.webdavUsername.value,
+              webdavPassword: refs.webdavPassword.value,
+              webdavRoot: refs.webdavRoot.value,
+              enabled: true,
+            });
+            const missing = firstMissingWebdavField(account);
+            if (missing) {
+              const [key, label] = missing;
+              toast(`请填写 ${label}`, "warn");
+              refs[key]?.focus();
+              return;
+            }
+            if (sameWebdavNamespace(account, current)) {
+              toast("目标 WebDAV 与当前连接是同一个同步空间", "warn");
+              refs.webdavUrl.focus();
+              return;
             }
             request = { newAccount: account };
           } else {
@@ -631,13 +474,13 @@ export function mount(root, ctx) {
             h(
               "div",
               {},
-              h("div", { class: "field-label" }, "新的存储方式"),
-              h("div", { class: "acc-switch-provider" }, providerLabel(targetProvider)),
+              h("div", { class: "field-label" }, "迁移目标"),
+              h("div", { class: "acc-switch-kind" }, "WebDAV 连接"),
             ),
-            h("span", { class: "badge info" }, iconEl(targetProvider === "webdav" ? "cloud" : "database"), "目标"),
+            h("span", { class: "badge info" }, iconEl("cloud"), "目标"),
           ),
-          h("label", { class: "field-label" }, "目标连接"),
-          targetSelect,
+          h("span", { class: "field-label" }, "目标连接"),
+          targetControl.root,
           h("div", { class: "acc-banner info acc-banner-form" }, iconEl("info"), bannerText),
           form,
           h(
@@ -651,8 +494,8 @@ export function mount(root, ctx) {
     });
   }
 
-  // d+e：进度对话框 + 调后端切换；对话框关闭即退订进度事件（切换在后端继续执行）
-  function runSwitch(request) {
+  // 进度对话框关闭即退订事件，迁移任务仍由后端继续执行。
+  function runSwitch(operation) {
     const stageDefs = [
       ["verify", "验证目标连接"],
       ["source_sync", "同步当前连接"],
@@ -667,7 +510,7 @@ export function mount(root, ctx) {
     let offEvent = () => {};
 
     activeSwitchDialog = ui.dialog({
-      title: "正在切换存储方式",
+      title: "正在迁移 WebDAV",
       width: 460,
       onClose: () => {
         offEvent();
@@ -680,9 +523,10 @@ export function mount(root, ctx) {
           const el = h("div", { class: "acc-switch-step" }, ico, h("span", { class: "acc-switch-label" }, label), count);
           return { key, el, ico, count };
         });
-        const msgLine = h("div", { class: "acc-switch-msg" }, "正在准备切换…");
+        const msgLine = h("div", { class: "acc-switch-msg" }, "正在准备迁移…");
         const errText = h("span", {});
         const errBanner = h("div", { class: "acc-banner err acc-switch-err" }, iconEl("alert"), errText);
+        const cancelBtn = h("button", { class: "btn btn-ghost", hidden: true }, "取消迁移");
         const doneBtn = h("button", { class: "btn btn-primary", disabled: true, onClick: () => close() }, "完成");
 
         const setRowState = (row, stateName) => {
@@ -694,6 +538,7 @@ export function mount(root, ctx) {
         // 失败时把最后活跃的阶段标红，用户能看清停在哪一步
         let lastActiveIdx = -1;
         const onProgress = (p) => {
+          if (!lifetime.isActive()) return;
           const stage = p?.stage;
           const idx = stage === "done" ? stageDefs.length : stageIndex.get(stage);
           if (idx == null) return;
@@ -703,6 +548,7 @@ export function mount(root, ctx) {
           if (p.message) msgLine.textContent = p.message;
           if (stage === "done") {
             errBanner.classList.remove("show");
+            cancelBtn.hidden = true;
             doneBtn.disabled = false;
             doneBtn.textContent = "完成";
             doneBtn.classList.add("btn-primary");
@@ -716,69 +562,137 @@ export function mount(root, ctx) {
           msgLine,
           errBanner,
           h("div", { class: "acc-switch-note" }, "提交交接前可以取消；提交后中断会保留进度并继续恢复。"),
-          h("div", { class: "acc-form-foot" }, doneBtn),
+          h("div", { class: "acc-form-foot" }, cancelBtn, doneBtn),
         );
 
         const showRetry = (result) => {
           if (lastActiveIdx >= 0) setRowState(rows[lastActiveIdx], "fail");
-          errText.textContent = result?.message || "迁移暂未完成，可从当前进度重试。";
+          errText.textContent = result?.message || "迁移暂未完成，可以从已保存的进度重试。";
           errBanner.classList.add("show");
           doneBtn.disabled = false;
           doneBtn.textContent = "重试";
           doneBtn.classList.add("btn-primary");
+          cancelBtn.hidden = !result?.transactionId;
+          cancelBtn.disabled = false;
+          cancelBtn.onclick = async () => {
+            const cancelled = await cancelPersistedMigration(result.transactionId);
+            if (cancelled) close();
+          };
           doneBtn.onclick = async () => {
             doneBtn.disabled = true;
+            cancelBtn.disabled = true;
             errBanner.classList.remove("show");
             await runAttempt(() => store.actions.resumeStorageMigration(result.transactionId));
           };
         };
 
+        const showCancelCleanupRetry = (result) => {
+          if (lastActiveIdx >= 0) setRowState(rows[lastActiveIdx], "fail");
+          errText.textContent = result?.message || "迁移已取消，但目标端临时交接标记仍在等待清理。";
+          errBanner.classList.add("show");
+          cancelBtn.hidden = true;
+          doneBtn.disabled = false;
+          doneBtn.textContent = "重试清理";
+          doneBtn.classList.add("btn-primary");
+          doneBtn.onclick = async () => {
+            doneBtn.disabled = true;
+            errBanner.classList.remove("show");
+            try {
+              const cleaned = await lifetime.wait(store.actions.cancelStorageMigration(result.transactionId));
+              if (!cleaned.active) return;
+              close();
+              toast("迁移取消收尾已完成", "ok");
+            } catch (e) {
+              if (!lifetime.isActive()) return;
+              errText.textContent = errMsg(e);
+              errBanner.classList.add("show");
+              doneBtn.disabled = false;
+            }
+          };
+        };
+
         const runAttempt = async (operation) => {
           try {
-            const result = await operation();
-            if (result?.status === "paused") {
-              const useLocal = await ui.confirm({
-                message: result.message || "目标存储已有数据。请选择取消切换，或明确使用本地数据继续。",
-                confirmText: "使用本地数据",
-                cancelText: "取消切换",
+            const operationResult = await lifetime.wait(operation());
+            if (!operationResult.active) return;
+            const result = operationResult.value;
+            if (["target_changed", "unavailable_backups", "unavailable_items", "cancel_pending_cleanup"].includes(result?.status)) {
+              const decision = await lifetime.handleResult({
+                ...result,
+                status: result.status === "unavailable_items" ? "unavailable_backups" : result.status,
               });
-              if (!useLocal) {
-                await store.actions.cancelStorageMigration(result.transactionId);
+              if (decision.ignored) return;
+              if (decision.action === "resume" || decision.action === "discard_unavailable_backups") {
+                await runAttempt(() => store.actions.resumeStorageMigration(
+                  result.transactionId,
+                  "",
+                  decision.request,
+                ));
+                return;
+              }
+              if (decision.action === "retry_cancel_cleanup") {
+                showCancelCleanupRetry({ ...result, message: decision.message });
+                return;
+              }
+              showRetry(result);
+              return;
+            }
+            if (result?.status === "paused") {
+              const useLocalResult = await lifetime.wait(ui.confirm({
+                message: result.message || "目标 WebDAV 已有数据。请选择取消迁移，或明确使用本地数据继续。",
+                confirmText: "使用本地数据",
+                cancelText: "取消迁移",
+              }));
+              if (!useLocalResult.active) return;
+              if (!useLocalResult.value) {
+                const cancelled = await lifetime.wait(store.actions.cancelStorageMigration(result.transactionId));
+                if (!cancelled.active) return;
                 close();
-                toast("已取消存储切换", "info");
+                toast("已取消 WebDAV 迁移", "info");
                 return;
               }
               await runAttempt(() => store.actions.resumeStorageMigration(result.transactionId, "local"));
               return;
             }
             if (result?.status === "retryable") {
-              if (needsRecoveryPassword(result.message)) {
+              if (webdavMigrationNeedsRecoveryPassword(result.message)) {
+                const migration = result?.snapshot?.state?.storageMigration || store.select.storageMigration();
                 const configured = await promptRecoveryPassword();
+                if (!lifetime.isActive()) return;
                 if (configured) {
                   errBanner.classList.remove("show");
                   msgLine.textContent = "恢复密码已设置，正在从已保存的进度继续迁移…";
-                  doneBtn.disabled = false;
-                  doneBtn.textContent = "重试";
-                  doneBtn.onclick = async () => {
-                    doneBtn.disabled = true;
-                    await runAttempt(() => store.actions.resumeStorageMigration(result.transactionId));
-                  };
+                  await runAttempt(() => store.actions.resumeStorageMigration(
+                    migration?.transactionId || result.transactionId,
+                    migration?.conflictGameId ? "local" : "",
+                  ));
                   return;
                 }
               }
               showRetry(result);
               return;
             }
+            if (!lifetime.isActive()) return;
             rows.forEach((row) => setRowState(row, "done"));
+            cancelBtn.hidden = true;
             doneBtn.disabled = false;
             doneBtn.textContent = "完成";
             doneBtn.onclick = () => close();
-            toast("存储方式已切换", "ok");
+            toast("WebDAV 迁移完成", "ok");
           } catch (e) {
-            if (needsRecoveryPassword(errMsg(e))) {
+            if (!lifetime.isActive()) return;
+            if (webdavMigrationNeedsRecoveryPassword(errMsg(e))) {
+              const migration = store.select.storageMigration();
               const configured = await promptRecoveryPassword();
-              if (configured && !disposed) {
-                await runAttempt(operation);
+              if (configured && lifetime.isActive()) {
+                await runAttempt(
+                  migration
+                    ? () => store.actions.resumeStorageMigration(
+                        migration.transactionId,
+                        migration.conflictGameId ? "local" : "",
+                      )
+                    : operation,
+                );
                 return;
               }
             }
@@ -788,243 +702,329 @@ export function mount(root, ctx) {
             doneBtn.disabled = false;
             doneBtn.textContent = "关闭";
             doneBtn.classList.remove("btn-primary");
-            toast(`切换失败：${errMsg(e)}`, "err");
+            toast(`迁移失败：${errMsg(e)}`, "err");
           }
         };
 
-        runAttempt(() => store.actions.switchStorage(request));
+        runAttempt(operation);
       },
     });
+  }
+
+  async function cancelPersistedMigration(transactionId) {
+    if (!transactionId || switchFlowBusy || !lifetime.isActive()) return false;
+    switchFlowBusy = true;
+    try {
+      const confirmedResult = await lifetime.wait(ui.confirm({
+        message: "确定取消这次 WebDAV 迁移吗？当前主连接会保持不变，已复制到目标端的临时数据不会启用。",
+        confirmText: "取消迁移",
+        cancelText: "返回",
+        tone: "danger",
+      }));
+      if (!confirmedResult.active || !confirmedResult.value) return false;
+      const cancelled = await lifetime.wait(store.actions.cancelStorageMigration(transactionId));
+      if (!cancelled.active) return false;
+      toast("已取消 WebDAV 迁移", "info");
+      return true;
+    } catch (e) {
+      if (lifetime.isActive()) toast(`取消迁移失败：${errMsg(e)}`, "err");
+      return false;
+    } finally {
+      switchFlowBusy = false;
+    }
+  }
+
+  async function continuePersistedMigration(migration) {
+    const view = webdavMigrationPresentation(migration);
+    if (!view || switchFlowBusy || activeSwitchDialog || !lifetime.isActive()) return;
+    switchFlowBusy = true;
+    try {
+      if (view.status === "cancel_pending_cleanup") {
+        const cleaned = await lifetime.wait(store.actions.cancelStorageMigration(view.transactionId));
+        if (!cleaned.active) return;
+        toast("迁移取消收尾已完成", "ok");
+        return;
+      }
+
+      if (view.status === "awaiting_credentials") {
+        const configured = await promptRecoveryPassword();
+        if (!configured || !lifetime.isActive()) return;
+      }
+
+      if (view.status === "paused") {
+        const useLocalResult = await lifetime.wait(ui.confirm({
+          message: view.message || "目标 WebDAV 已有数据。只能取消迁移，或明确使用本地数据覆盖后继续。",
+          confirmText: "使用本地数据继续",
+          cancelText: "返回",
+        }));
+        if (!useLocalResult.active || !useLocalResult.value) return;
+      }
+
+      if (view.status === "target_changed" || view.status === "unavailable_backups") {
+        const decision = await lifetime.handleResult({
+          status: view.status,
+          transactionId: view.transactionId,
+          message: view.message,
+          unavailableItems: view.unavailableItems,
+          snapshot: { state: { storageMigration: migration } },
+        });
+        if (decision.ignored || decision.action === "none") return;
+        runSwitch(() => store.actions.resumeStorageMigration(
+          view.transactionId,
+          "",
+          decision.request,
+        ));
+        return;
+      }
+
+      runSwitch(() => store.actions.resumeStorageMigration(
+        view.transactionId,
+        view.status === "paused" ? "local" : "",
+      ));
+    } catch (e) {
+      if (lifetime.isActive()) toast(`继续迁移失败：${errMsg(e)}`, "err");
+    } finally {
+      switchFlowBusy = false;
+    }
+  }
+
+  function migrationNotice(migration) {
+    const view = webdavMigrationPresentation(migration);
+    if (!view) return null;
+    const source = store.select.accounts().find((account) => account.id === migration.sourceAccountId);
+    const target = store.select.accounts().find((account) => account.id === migration.targetAccountId);
+    const route = source || target
+      ? `${source?.name || "当前连接"} → ${target?.name || "目标连接"}`
+      : "已保存的 WebDAV 迁移";
+    const continueLabel = view.status === "paused" ? "使用本地数据继续" : view.continueLabel;
+
+    return h(
+      "section",
+      { class: "acc-switch-target", "aria-live": "polite" },
+      h(
+        "div",
+        {},
+        h("div", { class: "field-label" }, view.title),
+        h("div", { class: "acc-switch-kind" }, route),
+        h("div", { class: "field-help" }, view.message),
+      ),
+      h(
+        "div",
+        { class: "acc-head-actions" },
+        view.canCancel
+          ? h("button", { class: "btn btn-sm btn-danger", onClick: () => cancelPersistedMigration(view.transactionId) }, "取消迁移")
+          : null,
+        h("button", { class: "btn btn-sm btn-primary", onClick: () => continuePersistedMigration(migration) }, continueLabel),
+      ),
+    );
   }
 
   /* ---------------- 票券卡 ---------------- */
 
   function ticket(acc) {
-    const webdav = isWebdav(acc);
-    const used = Math.max(Number(acc.usedBytes) || 0, 0);
-    const ratio = Math.min(used / QUOTA_BYTES, 1);
-    const meterTone = ratio >= 0.95 ? " danger" : ratio >= 0.8 ? " warn" : "";
-    const busyVerify = verifying.has(acc.id);
-
-    const switchInput = h("input", {
-      type: "checkbox",
-      checked: Boolean(acc.enabled),
-      disabled: toggling.has(acc.id),
-    });
-    switchInput.addEventListener("change", () => onToggle(acc, switchInput.checked, switchInput));
-
-    return h(
+    const refs = {
+      name: h("h3", { class: "acc-name" }),
+      badges: h("div", { class: "acc-badges" }),
+      server: h("span", { class: "acc-cid-v" }),
+      root: h("span", { class: "kv-v mono" }),
+      username: h("span", { class: "kv-v mono" }),
+      used: h("span", { class: "kv-v" }),
+      verifiedAt: h("span", { class: "kv-v" }),
+      issueText: h("span"),
+      footBadge: h("span"),
+      verifyText: h("span"),
+    };
+    refs.issue = h("div", { class: "acc-banner err" }, iconEl("alert"), refs.issueText);
+    const card = h(
       "article",
-      { class: `card card-hover acc-card${acc.enabled ? "" : " off"}${busyVerify ? " verifying" : ""}` },
-      // 上半：账号名 + 角色/验证徽记 + 打码 Account ID
+      { class: "card card-hover acc-card", dataset: { accountId: acc.id } },
       h(
         "div",
         { class: "acc-top" },
-        h(
-          "div",
-          { class: "acc-name-row" },
-          h("h3", { class: "acc-name" }, webdav && acc.isPrimary ? "主空间" : acc.name || "未命名账号"),
-          h(
-            "div",
-            { class: "acc-badges" },
-            webdav ? h("span", { class: "badge info" }, "WebDAV") : h("span", { class: "badge mute" }, "Cloudflare"),
-            acc.isPrimary
-              ? h("span", { class: "badge info" }, iconEl("database"), webdav ? "目录索引中心" : "D1 索引中心")
-              : h("span", { class: "badge mute" }, iconEl("hardDrive"), "存储节点"),
-            verifyBadge(acc),
-          ),
-        ),
-        // webdav 卡主行显示服务器 host，隐藏 Account ID
-        webdav
-          ? h(
-              "div",
-              { class: "acc-cid" },
-              h("span", { class: "acc-cid-k" }, "服务器"),
-              h("span", { class: "acc-cid-v" }, webdavHost(acc.webdavUrl)),
-            )
-          : h(
-              "div",
-              { class: "acc-cid" },
-              h("span", { class: "acc-cid-k" }, "ACCOUNT ID"),
-              h("span", { class: "acc-cid-v" }, maskId(acc.accountId)),
-            ),
+        h("div", { class: "acc-name-row" }, refs.name, refs.badges),
+        h("div", { class: "acc-cid" }, h("span", { class: "acc-cid-k" }, "服务器"), refs.server),
       ),
-      // 撕票齿孔分隔线（签名视觉）
       h("div", { class: "acc-perf", "aria-hidden": "true" }),
-      // 下半：存根信息
       h(
         "div",
         { class: "acc-body" },
-        webdav
-          ? h(
-              "div",
-              { class: "kv" },
-              h("span", { class: "kv-k" }, "根目录"),
-              h("span", { class: "kv-v mono" }, acc.webdavRoot || "GameSync"),
-            )
-          : h(
-              "div",
-              { class: "kv" },
-              h("span", { class: "kv-k" }, "R2 Bucket"),
-              h("span", { class: "kv-v mono" }, acc.r2Bucket || "未配置"),
-            ),
-        h(
-          "div",
-          { class: "kv" },
-          h("span", { class: "kv-k" }, "已用空间"),
-          // webdav 无固定免费额度，不标 10GB 分母
-          h("span", { class: "kv-v" }, webdav ? fmtBytes(used) : `${fmtBytes(used)} / 10 GB`),
-        ),
-        webdav
-          ? null
-          : h(
-              "div",
-              { class: `acc-meter${meterTone}` },
-              h("i", { style: { width: `${used > 0 ? Math.max(ratio * 100, 1.5) : 0}%` } }),
-            ),
-        h(
-          "div",
-          { class: "kv" },
-          h("span", { class: "kv-k" }, "上次验证"),
-          h("span", { class: "kv-v" }, fmtTime(acc.lastVerifiedAt)),
-        ),
-        acc.usageWarning ? h("div", { class: "acc-banner warn" }, iconEl("alert"), h("span", {}, acc.usageWarning)) : null,
-        acc.lastError ? h("div", { class: "acc-banner err" }, iconEl("alert"), h("span", {}, acc.lastError)) : null,
+        h("div", { class: "kv" }, h("span", { class: "kv-k" }, "根目录"), refs.root),
+        h("div", { class: "kv" }, h("span", { class: "kv-k" }, "用户名"), refs.username),
+        h("div", { class: "kv" }, h("span", { class: "kv-k" }, "已用空间"), refs.used),
+        h("div", { class: "kv" }, h("span", { class: "kv-k" }, "上次验证"), refs.verifiedAt),
+        refs.issue,
       ),
-      // 卡脚：启用开关 + 验证 / 编辑 / 删除
       h(
         "div",
         { class: "acc-foot" },
-        h(
-          "label",
-          { class: "acc-toggle" },
-          h("span", { class: "switch" }, switchInput),
-          h("span", { class: "acc-toggle-text" }, acc.enabled ? "已启用" : "已停用"),
-        ),
+        refs.footBadge,
         h(
           "div",
           { class: "acc-actions" },
-          h(
+          (refs.verifyBtn = h(
             "button",
-            { class: `btn btn-sm${busyVerify ? " busy" : ""}`, onClick: () => onVerify(acc) },
+            { class: "btn btn-sm", onClick: () => onVerify(card.__account) },
             iconEl("refresh"),
-            busyVerify ? "验证中" : "验证",
-          ),
-          h("button", { class: "btn btn-sm", onClick: () => openForm(acc) }, iconEl("pencil"), "编辑"),
+            refs.verifyText,
+          )),
+          h("button", { class: "btn btn-sm", onClick: () => openForm(card.__account) }, iconEl("pencil"), "编辑"),
           h(
             "button",
-            { class: "btn btn-sm btn-danger", onClick: () => store.actions.deleteAccount(acc.id) },
+            { class: "btn btn-sm btn-danger", onClick: () => store.actions.deleteAccount(card.__account?.id) },
             iconEl("trash"),
-            webdav ? "断开" : "删除",
+            "删除",
           ),
         ),
       ),
     );
+    card.__accountRefs = refs;
+    updateTicket(card, acc);
+    return card;
+  }
+
+  function updateTicket(card, acc) {
+    const refs = card.__accountRefs;
+    const busyVerify = verifying.has(acc.id);
+    const validWithWarning = isValid(acc) && Boolean(acc.lastError);
+    const issue = acc.lastError || "";
+    card.__account = acc;
+    card.dataset.accountId = acc.id;
+    card.className = `card card-hover acc-card${acc.isPrimary ? "" : " off"}${busyVerify ? " verifying" : ""}`;
+    refs.name.textContent = acc.name || (acc.isPrimary ? "主连接" : "备用连接");
+    refs.badges.replaceChildren(
+      acc.isPrimary
+        ? h("span", { class: "badge ok" }, iconEl("cloud"), "主连接")
+        : h("span", { class: "badge mute" }, iconEl("hardDrive"), "备用连接"),
+      verifyBadge(acc),
+    );
+    refs.server.textContent = webdavHost(acc.webdavUrl);
+    refs.root.textContent = acc.webdavRoot || "GameSync";
+    refs.username.textContent = acc.webdavUsername || "未配置";
+    refs.used.textContent = fmtBytes(Math.max(Number(acc.usedBytes) || 0, 0));
+    refs.verifiedAt.textContent = fmtTime(acc.lastVerifiedAt);
+    refs.issue.hidden = !issue;
+    refs.issue.className = `acc-banner ${validWithWarning ? "warn" : "err"}`;
+    refs.issueText.textContent = validWithWarning ? `连接有效，但目录恢复失败：${issue}` : issue;
+    refs.footBadge.className = `badge ${acc.isPrimary ? "ok" : "mute"}`;
+    refs.footBadge.textContent = acc.isPrimary ? "当前主连接" : "已停用";
+    refs.verifyBtn.className = `btn btn-sm${busyVerify ? " busy" : ""}`;
+    refs.verifyBtn.disabled = busyVerify;
+    refs.verifyText.textContent = busyVerify ? "验证中" : validWithWarning ? "重试恢复" : "验证";
   }
 
   /* ---------------- 页面渲染 ---------------- */
 
-  function render() {
-    const allAccounts = store.select.accounts();
-    const primary = allAccounts.find((account) => account.isPrimary);
-    const webdavMode = Boolean(primary && isWebdav(primary));
-    const accounts = webdavMode ? [primary] : allAccounts;
-    root.innerHTML = "";
-
-    // 当前主账号：头部徽章展示存储方式，存在时才提供「切换存储方式」入口
-
-    const page = h("div", { class: "page acc-page" });
-    page.append(
+  const currentHostText = h("span");
+  const currentHostBadge = h("span", { class: "badge info" }, iconEl("cloud"), currentHostText);
+  const migrateButton = h("button", { class: "btn", onClick: () => startSwitch() }, iconEl("refresh"), "迁移 WebDAV");
+  const migrationHost = h("div", { class: "acc-migration-host" });
+  const recoveryHost = h("div", { class: "acc-recovery-host" });
+  const empty = h(
+    "div",
+    { class: "empty" },
+    h("div", { class: "empty-icon", html: icon("cloud") }),
+    h("div", { class: "empty-title" }, "还没有 WebDAV 连接"),
+    h("div", { class: "empty-text" }, "填写 WebDAV 服务器、用户名和密码后即可建立首个主连接。"),
+    h("button", { class: "btn btn-primary", onClick: () => openForm(null) }, iconEl("plus"), "添加 WebDAV"),
+  );
+  const grid = h("div", { class: "acc-grid stagger" });
+  const page = h(
+    "div",
+    { class: "page acc-page" },
+    h(
+      "header",
+      { class: "acc-head" },
       h(
-        "header",
-        { class: "acc-head" },
-        h(
-          "div",
-          {},
-          h("h1", { class: "acc-title" }, "云账号"),
-          h(
-            "p",
-            { class: "acc-sub" },
-            webdavMode
-              ? "当前 WebDAV 地址与根目录共同构成唯一同步空间；更换空间请使用“切换存储方式”。"
-              : "第一个账号为主账号，承载云端目录索引；其余为 Cloudflare 存储副账号。",
-          ),
-        ),
-        h(
-          "div",
-          { class: "acc-head-actions" },
-          primary
-            ? h(
-                "span",
-                { class: "badge info" },
-                iconEl(isWebdav(primary) ? "cloud" : "database"),
-                `当前：${providerLabel(isWebdav(primary) ? "webdav" : "cloudflare")}`,
-              )
-            : null,
-          primary
-            ? h("button", { class: "btn", onClick: () => startSwitch() }, iconEl("refresh"), "切换存储方式")
-            : null,
-          webdavMode
-            ? null
-            : h(
-                "button",
-                { class: "btn btn-primary", onClick: () => openForm(null, ctx.params?.provider) },
-                iconEl("plus"),
-                "添加账号",
-              ),
-        ),
+        "div",
+        {},
+        h("h1", { class: "acc-title" }, "WebDAV"),
+        h("p", { class: "acc-sub" }, "保存多个 WebDAV 连接；当前主连接负责目录与对象同步，迁移成功后旧连接会保留并停用。"),
       ),
-    );
+      h(
+        "div",
+        { class: "acc-head-actions" },
+        currentHostBadge,
+        migrateButton,
+        h("button", { class: "btn btn-primary", onClick: () => openForm(null) }, iconEl("plus"), "添加连接"),
+      ),
+    ),
+    recoveryHost,
+    migrationHost,
+    empty,
+    grid,
+  );
+  root.append(page);
 
-    if (!accounts.length) {
-      page.append(
-        h(
-          "div",
-          { class: "empty" },
-          h("div", { class: "empty-icon", html: icon("cloud") }),
-          h("div", { class: "empty-title" }, "还没有云账号"),
-          h(
-            "div",
-            { class: "empty-text" },
-            "接入 Cloudflare 或 WebDAV 账号后，存档才能同步到云端。第一个账号将成为主账号，承载云端目录索引。",
-          ),
-          h(
-            "button",
-            { class: "btn btn-primary", onClick: () => openForm(null, ctx.params?.provider) },
-            iconEl("plus"),
-            "添加账号",
-          ),
-        ),
-      );
-      root.append(page);
-      return;
+  let renderedMigrationSig = "";
+  let renderedRecoverySig = "";
+  function render() {
+    const accounts = store.select.accounts();
+    const primary = accounts.find((account) => account.isPrimary);
+    const migration = store.select.storageMigration();
+    const recovery = store.select.recoveryStatus();
+    currentHostBadge.hidden = !primary;
+    currentHostText.textContent = primary ? `当前：${webdavHost(primary.webdavUrl)}` : "";
+    migrateButton.hidden = !primary || Boolean(migration);
+    empty.hidden = accounts.length > 0;
+    grid.hidden = accounts.length === 0;
+
+    reconcileKeyedChildren(grid, accounts, {
+      keyOf: (account) => account.id,
+      keyOfChild: (card) => card.dataset.accountId,
+      create: ticket,
+      update: updateTicket,
+    });
+
+    const migrationSig = JSON.stringify(migration || null);
+    if (migrationSig !== renderedMigrationSig) {
+      renderedMigrationSig = migrationSig;
+      const notice = migrationNotice(migration);
+      migrationHost.replaceChildren(...(notice ? [notice] : []));
     }
 
-    const grid = h("div", { class: "acc-grid stagger" });
-    for (const acc of accounts) grid.append(ticket(acc));
-    page.append(grid);
-    root.append(page);
+    const recoveryError = recovery?.lastRecoveryError || "";
+    const recoverySig = JSON.stringify([primary?.id || "", recoveryError]);
+    if (recoverySig !== renderedRecoverySig) {
+      renderedRecoverySig = recoverySig;
+      recoveryHost.replaceChildren(...(recoveryError && primary
+        ? [h(
+            "div",
+            { class: "acc-banner warn", role: "status" },
+            iconEl("alert"),
+            h("span", {}, `WebDAV 连接有效，但目录恢复失败：${recoveryError}`),
+            h("button", { class: "btn btn-sm", onClick: () => onVerify(primary) }, "重试恢复"),
+          )]
+        : []));
+    }
   }
 
   render();
   // 渲染签名：账号数据没变时跳过重建（避免无关通知引发闪烁）
-  let renderedSig = JSON.stringify(store.select.accounts());
+  let renderedSig = JSON.stringify([
+    store.select.accounts(),
+    store.select.storageMigration(),
+    store.select.recoveryStatus(),
+  ]);
   const off = store.subscribe(() => {
-    const sig = JSON.stringify(store.select.accounts());
+    const sig = JSON.stringify([
+      store.select.accounts(),
+      store.select.storageMigration(),
+      store.select.recoveryStatus(),
+    ]);
     if (sig === renderedSig) return;
     renderedSig = sig;
     render();
   });
 
-  // welcome 页「配置云端存储」跳转过来时自动打开新建抽屉（provider 预选）
+  // 欢迎页直达 WebDAV 配置时自动打开新建抽屉。
   if (ctx.params?.openNew) {
     window.setTimeout(() => {
-      if (!disposed) openForm(null, ctx.params?.provider);
+      if (lifetime.isActive()) openForm(null);
     }, 60);
   }
 
   return () => {
-    disposed = true;
+    lifetime.dispose();
     off();
     activeDrawer?.close();
     activeSwitchDialog?.close();

@@ -6,8 +6,10 @@ import { api } from "./api.js";
 import { store } from "./store.js";
 import { router } from "./router.js";
 import { ui, toast } from "./ui.js";
+import { routeForSearchInput } from "./navigation-search.js";
 
 import { mount as mountLibrary } from "./views/library.js";
+import { mount as mountSteam } from "./views/steam.js";
 import { mount as mountGame } from "./views/game.js";
 import { mount as mountTags } from "./views/tags.js";
 import { mount as mountAccounts } from "./views/accounts.js";
@@ -40,7 +42,7 @@ function bindWindowControls() {
 
 /* ---------------- chrome：导航页签 + 墨条 ---------------- */
 
-const NAV_PAGES = ["library", "tags", "accounts", "activity", "settings"];
+const NAV_PAGES = ["library", "steam", "tags", "accounts", "activity", "settings"];
 
 function bindChromeNav() {
   const nav = document.getElementById("chrome-nav");
@@ -66,7 +68,11 @@ function bindChromeNav() {
 
   const updateInk = (page) => {
     const active = nav.querySelector(`.chrome-tab[data-page="${page}"]`);
-    nav.querySelectorAll(".chrome-tab").forEach((t) => t.classList.toggle("active", t === active));
+    nav.querySelectorAll(".chrome-tab").forEach((t) => {
+      t.classList.toggle("active", t === active);
+      if (t === active) t.setAttribute("aria-current", "page");
+      else t.removeAttribute("aria-current");
+    });
     if (active) {
       inkBar.style.left = `${active.offsetLeft + 6}px`;
       inkBar.style.width = `${active.offsetWidth - 12}px`;
@@ -93,7 +99,8 @@ function bindChromeTools() {
   input.addEventListener("input", () => {
     box.classList.toggle("has-value", Boolean(input.value));
     store.actions.setSearch(input.value);
-    if (input.value && !["library"].includes(router.current.page)) router.navigate("library");
+    const targetPage = routeForSearchInput(router.current.page, input.value);
+    if (targetPage !== router.current.page) router.navigate(targetPage);
   });
   clearBtn.addEventListener("click", () => {
     input.value = "";
@@ -146,6 +153,7 @@ async function boot() {
   router.register(
     {
       library: mountLibrary,
+      steam: mountSteam,
       game: mountGame,
       tags: mountTags,
       accounts: mountAccounts,
@@ -162,7 +170,7 @@ async function boot() {
   if (api.isMock) {
     console.info("[GameSync] mock 模式：浏览器试驾，数据为演示样例");
     // 浏览器控制台调试钩子（仅 mock 模式暴露）
-    window.__gs = { store, api, router };
+    if (Object.isExtensible(window)) window.__gs = { store, api, router };
   }
 
   try {

@@ -432,6 +432,19 @@
   background: var(--card-warm);
 }
 
+.gd-bk-row.is-unavailable {
+  background: linear-gradient(90deg, var(--crimson-soft), transparent 32%);
+}
+
+.gd-bk-row.is-unknown {
+  background: linear-gradient(90deg, var(--ochre-soft), transparent 32%);
+}
+
+.gd-bk-row.is-unavailable:hover,
+.gd-bk-row.is-unknown:hover {
+  background-color: var(--card-warm);
+}
+
 .gd-bk-row + .gd-bk-row {
   border-top: 1px dashed var(--line);
 }
@@ -445,12 +458,26 @@
   min-width: 0;
 }
 
+.gd-bk-name-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
 .gd-bk-name {
+  min-width: 0;
   font-size: 13.5px;
   font-weight: 600;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.gd-bk-status {
+  padding: 2px 7px;
+  font-size: 10.5px;
+  white-space: nowrap;
 }
 
 .gd-bk-file {

@@ -13,6 +13,11 @@
   padding: 0;
 }
 
+/* Keep hidden state authoritative over component flex/grid styles. */
+[hidden]:not([hidden="until-found"]) {
+  display: none !important;
+}
+
 button,
 input,
 select,
@@ -193,7 +198,9 @@ body.booting .chrome-tools {
   *::before,
   *::after {
     animation-duration: 0.01ms !important;
+    animation-delay: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
+    transition-delay: 0.01ms !important;
   }
 }

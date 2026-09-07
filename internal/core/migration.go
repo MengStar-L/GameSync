@@ -16,20 +16,72 @@ var (
 	ErrStorageMigrationCommitted = errors.New("storage migration is already committed")
 )
 
-func validateStorageHandoffUpdate(handoff StorageHandoff, expectedGeneration int64) error {
+func validateStorageHandoff(handoff StorageHandoff) error {
 	handoff.TransactionID = strings.TrimSpace(handoff.TransactionID)
 	handoff.SourceAccountID = strings.TrimSpace(handoff.SourceAccountID)
 	handoff.TargetAccountID = strings.TrimSpace(handoff.TargetAccountID)
 	if handoff.TransactionID == "" || handoff.SourceAccountID == "" || handoff.TargetAccountID == "" {
 		return errors.New("storage handoff identifiers are incomplete")
 	}
+	if _, err := SafeLocalPathSegment(handoff.TransactionID, "storage handoff transaction ID"); err != nil {
+		return err
+	}
 	if handoff.State != StorageHandoffPrepared && handoff.State != StorageHandoffCommitted {
 		return errors.New("storage handoff state is invalid")
 	}
-	if handoff.Generation < expectedGeneration || handoff.Generation == 0 {
+	if handoff.Generation == 0 {
 		return ErrStorageHandoffChanged
 	}
 	return nil
+}
+
+func storageHandoffIdentityMatches(left, right StorageHandoff) bool {
+	return strings.TrimSpace(left.TransactionID) == strings.TrimSpace(right.TransactionID) &&
+		strings.TrimSpace(left.SourceAccountID) == strings.TrimSpace(right.SourceAccountID) &&
+		strings.TrimSpace(left.TargetAccountID) == strings.TrimSpace(right.TargetAccountID) &&
+		left.Generation == right.Generation
+}
+
+func validateStorageHandoffUpdate(current *StorageHandoff, currentGeneration int64, next StorageHandoff, expectedGeneration int64) error {
+	if err := validateStorageHandoff(next); err != nil {
+		return err
+	}
+	if expectedGeneration < 0 || currentGeneration != expectedGeneration {
+		return ErrStorageHandoffChanged
+	}
+	if current == nil {
+		if next.Generation <= currentGeneration {
+			return ErrStorageHandoffChanged
+		}
+		return nil
+	}
+	if err := validateStorageHandoff(*current); err != nil || current.Generation != currentGeneration {
+		return ErrStorageHandoffChanged
+	}
+
+	sameIdentity := storageHandoffIdentityMatches(*current, next)
+	switch current.State {
+	case StorageHandoffPrepared:
+		// Prepared is a transaction lock. Only that exact transaction may be
+		// replayed or promoted to committed, regardless of generation.
+		if !sameIdentity {
+			return ErrStorageHandoffChanged
+		}
+		return nil
+	case StorageHandoffCommitted:
+		if sameIdentity {
+			if next.State != StorageHandoffCommitted {
+				return ErrStorageHandoffChanged
+			}
+			return nil
+		}
+		if strings.TrimSpace(current.TransactionID) == strings.TrimSpace(next.TransactionID) || next.Generation <= currentGeneration {
+			return ErrStorageHandoffChanged
+		}
+		return nil
+	default:
+		return ErrStorageHandoffChanged
+	}
 }
 
 func (s *Store) BeginStorageMigration(migration StorageMigrationState) error {
@@ -41,6 +93,12 @@ func (s *Store) BeginStorageMigration(migration StorageMigrationState) error {
 	migration.TargetAccountID = strings.TrimSpace(migration.TargetAccountID)
 	if migration.TransactionID == "" || migration.SourceAccountID == "" || migration.TargetAccountID == "" {
 		return errors.New("storage migration identifiers are incomplete")
+	}
+	if _, err := SafeLocalPathSegment(migration.TransactionID, "storage migration transaction ID"); err != nil {
+		return err
+	}
+	if err := validateStateLocalPathIDs(AppState{StorageMigration: &migration}); err != nil {
+		return err
 	}
 	if s.state.StorageMigration != nil && s.state.StorageMigration.TransactionID != migration.TransactionID {
 		return ErrStorageMigrationChanged
@@ -69,6 +127,11 @@ func (s *Store) UpdateStorageMigrationItem(transactionID string, item StorageMig
 		return err
 	}
 	item = normalizeStorageMigrationItem(item)
+	if item.GameID != "" {
+		if err := ValidateGameID(item.GameID); err != nil {
+			return err
+		}
+	}
 	for index := range migration.Items {
 		if storageMigrationItemID(migration.Items[index]) == storageMigrationItemID(item) {
 			migration.Items[index] = item
@@ -92,7 +155,13 @@ func (s *Store) PauseStorageMigration(transactionID, gameID, message string) err
 	if migration.Phase == MigrationPhaseSourceCommitted || migration.Phase == MigrationPhaseLocalCommitted {
 		return ErrStorageMigrationCommitted
 	}
-	migration.ConflictGameID = strings.TrimSpace(gameID)
+	gameID = strings.TrimSpace(gameID)
+	if gameID != "" {
+		if err := ValidateGameID(gameID); err != nil {
+			return err
+		}
+	}
+	migration.ConflictGameID = gameID
 	migration.LastError = strings.TrimSpace(message)
 	migration.UpdatedAt = time.Now()
 	return s.saveLocked()
@@ -112,6 +181,39 @@ func (s *Store) MarkStorageMigrationPhase(transactionID, phase string) error {
 	migration.Phase = phase
 	migration.ConflictGameID = ""
 	migration.LastError = ""
+	migration.UpdatedAt = time.Now()
+	return s.saveLocked()
+}
+
+func (s *Store) UpdateStorageMigrationTargetRevision(transactionID string, revision int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	migration, err := s.storageMigrationLocked(transactionID)
+	if err != nil {
+		return err
+	}
+	migration.TargetRevision = revision
+	migration.UpdatedAt = time.Now()
+	return s.saveLocked()
+}
+
+func (s *Store) MarkStorageMigrationCancelPending(transactionID, message string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	migration, err := s.storageMigrationLocked(transactionID)
+	if err != nil {
+		return err
+	}
+	if migration.Phase == MigrationPhaseSourceCommitted || migration.Phase == MigrationPhaseLocalCommitted {
+		return ErrStorageMigrationCommitted
+	}
+	if migration.Phase != MigrationPhaseCopying && migration.Phase != MigrationPhaseTargetReady && migration.Phase != MigrationPhaseCancelPending {
+		return fmt.Errorf("storage migration is not prepared for target cleanup")
+	}
+	migration.Phase = MigrationPhaseCancelPending
+	migration.LastError = strings.TrimSpace(message)
 	migration.UpdatedAt = time.Now()
 	return s.saveLocked()
 }
@@ -146,9 +248,12 @@ func (s *Store) FinishStorageMigration(transactionID string) error {
 	return s.saveLocked()
 }
 
-func (s *Store) CommitStorageMigration(transactionID string, target CloudflareAccount, games []Game, handoff StorageHandoff) error {
+func (s *Store) CommitStorageMigration(transactionID string, target StorageAccount, games []Game, handoff StorageHandoff) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := validateGameIDs(games, "storage migration commit"); err != nil {
+		return err
+	}
 
 	migration, err := s.storageMigrationLocked(transactionID)
 	if err != nil {
@@ -157,7 +262,11 @@ func (s *Store) CommitStorageMigration(transactionID string, target CloudflareAc
 	if migration.Phase != MigrationPhaseSourceCommitted {
 		return fmt.Errorf("storage migration is not source-committed")
 	}
-	if handoff.State != StorageHandoffCommitted || handoff.TransactionID != migration.TransactionID || handoff.TargetAccountID != migration.TargetAccountID {
+	expectedHandoff := StorageHandoff{
+		TransactionID: migration.TransactionID, SourceAccountID: migration.SourceAccountID,
+		TargetAccountID: migration.TargetAccountID, Generation: migration.Generation,
+	}
+	if handoff.State != StorageHandoffCommitted || !storageHandoffIdentityMatches(handoff, expectedHandoff) {
 		return errors.New("storage handoff does not match migration")
 	}
 	if strings.TrimSpace(target.ID) != migration.TargetAccountID {
@@ -190,9 +299,12 @@ func (s *Store) CommitStorageMigration(transactionID string, target CloudflareAc
 		s.state.Accounts = append(s.state.Accounts, target)
 	}
 
-	s.state.Games = cloneState(AppState{Games: games}).Games
+	s.state.Games = s.gamesForStorageTransitionLocked(cloneState(AppState{Games: games}).Games, target.ID)
 	for index := range s.state.Games {
 		game := &s.state.Games[index]
+		if game.ManagementDisabled {
+			continue
+		}
 		game.StorageAccountID = target.ID
 		game.BackupStorageAccountID = target.ID
 		if strings.TrimSpace(game.AutoBackupAccountID) != "" {
@@ -209,6 +321,7 @@ func (s *Store) CommitStorageMigration(transactionID string, target CloudflareAc
 	migration.UpdatedAt = now
 	s.state.CatalogSync.Dirty = true
 	s.state.CatalogSync.InitialPullCompleted = true
+	s.state.CatalogSync.LastKnownRevision = migration.TargetRevision
 	s.state.CatalogSync.LastQueuedAt = &now
 	s.normalizeAccountsLocked()
 	s.reorderAccountsLocked()
@@ -216,9 +329,20 @@ func (s *Store) CommitStorageMigration(transactionID string, target CloudflareAc
 	return s.saveLocked()
 }
 
-func (s *Store) FollowStorageHandoff(target CloudflareAccount, games []Game, handoff StorageHandoff) error {
+func (s *Store) FollowStorageHandoff(target StorageAccount, games []Game, handoff StorageHandoff) error {
+	return s.followStorageHandoff(target, games, handoff, -1)
+}
+
+func (s *Store) FollowStorageHandoffAtRevision(target StorageAccount, games []Game, handoff StorageHandoff, targetRevision int64) error {
+	return s.followStorageHandoff(target, games, handoff, targetRevision)
+}
+
+func (s *Store) followStorageHandoff(target StorageAccount, games []Game, handoff StorageHandoff, targetRevision int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := validateGameIDs(games, "storage handoff"); err != nil {
+		return err
+	}
 
 	if handoff.State != StorageHandoffCommitted || handoff.Generation <= s.state.StorageGeneration {
 		return ErrStorageHandoffChanged
@@ -253,9 +377,12 @@ func (s *Store) FollowStorageHandoff(target CloudflareAccount, games []Game, han
 		s.state.Accounts = append(s.state.Accounts, target)
 	}
 
-	s.state.Games = cloneState(AppState{Games: games}).Games
+	s.state.Games = s.gamesForStorageTransitionLocked(cloneState(AppState{Games: games}).Games, target.ID)
 	for index := range s.state.Games {
 		game := &s.state.Games[index]
+		if game.ManagementDisabled {
+			continue
+		}
 		game.StorageAccountID = target.ID
 		game.BackupStorageAccountID = target.ID
 		if strings.TrimSpace(game.AutoBackupAccountID) != "" {
@@ -270,6 +397,9 @@ func (s *Store) FollowStorageHandoff(target CloudflareAccount, games []Game, han
 	s.state.LastStorageHandoff = &handoffCopy
 	s.state.CatalogSync.Dirty = true
 	s.state.CatalogSync.InitialPullCompleted = true
+	if targetRevision >= 0 {
+		s.state.CatalogSync.LastKnownRevision = targetRevision
+	}
 	s.state.CatalogSync.LastQueuedAt = &now
 	s.normalizeAccountsLocked()
 	s.reorderAccountsLocked()
@@ -277,11 +407,61 @@ func (s *Store) FollowStorageHandoff(target CloudflareAccount, games []Game, han
 	return s.saveLocked()
 }
 
+// gamesForStorageTransitionLocked keeps terminal local deletes stronger than a
+// stale migration snapshot. A pending cleanup that targets the new account must
+// also repeat every remote step there, even if it already completed on the old
+// account.
+func (s *Store) gamesForStorageTransitionLocked(games []Game, targetAccountID string) []Game {
+	deletedGameIDs := make(map[string]bool, len(s.state.Tombstones.Games)+len(s.state.PendingGameCleanups))
+	tombstonedGameIDs := make(map[string]bool, len(s.state.Tombstones.Games))
+	incomingGameIDs := make(map[string]bool, len(games))
+	for _, game := range games {
+		incomingGameIDs[strings.TrimSpace(game.ID)] = true
+	}
+	for gameID := range s.state.Tombstones.Games {
+		gameID = strings.TrimSpace(gameID)
+		deletedGameIDs[gameID] = true
+		tombstonedGameIDs[gameID] = true
+	}
+
+	targetAccountID = strings.TrimSpace(targetAccountID)
+	for index := range s.state.PendingGameCleanups {
+		cleanup := &s.state.PendingGameCleanups[index]
+		gameID := strings.TrimSpace(cleanup.GameID)
+		deletedGameIDs[gameID] = true
+		if !incomingGameIDs[gameID] && !tombstonedGameIDs[gameID] {
+			continue
+		}
+		cleanup.CatalogAccountID = targetAccountID
+		cleanup.StorageAccountID = targetAccountID
+		cleanup.CoverAccountID = targetAccountID
+		cleanup.BackupAccountIDs = []string{targetAccountID}
+		cleanup.TombstoneConfirmed = false
+		cleanup.CatalogRecordsCleared = false
+		cleanup.SaveObjectsCleared = false
+		cleanup.CoverObjectsCleared = false
+		cleanup.BackupObjectsCleared = map[string]bool{}
+	}
+
+	filtered := make([]Game, 0, len(games))
+	for _, game := range games {
+		if deletedGameIDs[strings.TrimSpace(game.ID)] {
+			continue
+		}
+		filtered = append(filtered, game)
+	}
+	return filtered
+}
+
 func (s *Store) storageMigrationLocked(transactionID string) (*StorageMigrationState, error) {
 	if s.state.StorageMigration == nil {
 		return nil, ErrNoStorageMigration
 	}
-	if strings.TrimSpace(transactionID) == "" || s.state.StorageMigration.TransactionID != strings.TrimSpace(transactionID) {
+	transactionID = strings.TrimSpace(transactionID)
+	if _, err := SafeLocalPathSegment(transactionID, "storage migration transaction ID"); err != nil {
+		return nil, err
+	}
+	if s.state.StorageMigration.TransactionID != transactionID {
 		return nil, ErrStorageMigrationChanged
 	}
 	return s.state.StorageMigration, nil
@@ -295,6 +475,8 @@ func validMigrationTransition(current, next string) bool {
 	case MigrationPhaseCopying:
 		return next == MigrationPhaseTargetReady
 	case MigrationPhaseTargetReady:
+		return next == MigrationPhaseSourceCommitted
+	case MigrationPhaseCancelPending:
 		return next == MigrationPhaseSourceCommitted
 	case MigrationPhaseSourceCommitted:
 		return next == MigrationPhaseLocalCommitted
@@ -313,6 +495,7 @@ func normalizeStorageMigrationItem(item StorageMigrationItem) StorageMigrationIt
 	item.SHA256 = strings.ToLower(strings.TrimSpace(item.SHA256))
 	item.Status = strings.TrimSpace(item.Status)
 	item.LastError = strings.TrimSpace(item.LastError)
+	item.UnavailableReason = strings.TrimSpace(item.UnavailableReason)
 	if item.Status == "" {
 		item.Status = MigrationItemPending
 	}

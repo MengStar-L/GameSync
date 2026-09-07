@@ -1,15 +1,13 @@
 // ============================================================
 // views/welcome.js —— 首次启动欢迎页（整页路由，前缀 .wel-）
 // 居中舞台：品牌墨块 + Fraunces 标题 + 选择卡 + 底部隐私小字
-// 两级步骤（同页切换）：三选卡 →「配置云端存储」→ 选择存储方式
-// （Cloudflare R2 / WebDAV 两张 provider 大卡，带返回）。
 // 本页不展示 store 数据，DOM 只在挂载时构建一次；
 // 恢复流程中避免因 boot() 触发的快照通知重建 DOM 而丢失 busy 态。
 // ============================================================
 
 export function mount(root, ctx) {
   const { store, api, ui, router } = ctx;
-  const { h, icon, iconEl } = ui;
+  const { h, icon } = ui;
 
   let restoring = false;
   let alive = true;
@@ -39,7 +37,7 @@ export function mount(root, ctx) {
   const restore = makeCard({
     iconName: "upload",
     name: "从备份恢复",
-    desc: "导入配置备份文件，恢复全部游戏与账号设置",
+    desc: "导入配置备份文件，恢复全部游戏与 WebDAV 设置",
     hint: "选择备份文件",
     onClick: handleRestore,
   });
@@ -67,12 +65,12 @@ export function mount(root, ctx) {
 
   const configure = makeCard({
     iconName: "cloud",
-    name: "配置云端存储",
-    desc: "接入 Cloudflare 或 WebDAV，把存档同步到你自己的云端",
-    hint: "选择存储方式",
+    name: "配置 WebDAV",
+    desc: "连接你的 Nextcloud、坚果云或 NAS，同步游戏存档",
+    hint: "添加 WebDAV",
     onClick: () => {
       if (restoring) return;
-      showStep("provider");
+      router.navigate("accounts", { openNew: true });
     },
   });
 
@@ -87,55 +85,11 @@ export function mount(root, ctx) {
     },
   });
 
-  /* ---------- 子步骤：选择存储方式 ---------- */
-
-  const cfCard = makeCard({
-    iconName: "cloud",
-    name: "Cloudflare R2",
-    desc: "免费额度大 · 需要一点配置",
-    hint: "使用 Cloudflare",
-    onClick: () => router.navigate("accounts", { openNew: true, provider: "cloudflare" }),
-  });
-
-  const davCard = makeCard({
-    iconName: "hardDrive",
-    name: "WebDAV",
-    desc: "Nextcloud/坚果云/NAS · 填地址账号密码即用",
-    hint: "使用 WebDAV",
-    onClick: () => router.navigate("accounts", { openNew: true, provider: "webdav" }),
-  });
-
   const stepMain = h(
     "div",
     { class: "wel-step" },
     h("div", { class: "wel-cards stagger" }, restore.card, configure.card, browse.card),
   );
-
-  const stepProvider = h(
-    "div",
-    { class: "wel-step wel-step-provider off" },
-    h(
-      "div",
-      { class: "wel-step-bar" },
-      h(
-        "button",
-        { class: "btn btn-ghost btn-sm wel-back", type: "button", onClick: () => showStep("main") },
-        iconEl("chevronLeft"),
-        "返回",
-      ),
-    ),
-    h("h2", { class: "wel-step-title" }, "选择存储方式"),
-    h("p", { class: "wel-step-sub" }, "两种方式的数据都只属于你，之后也可以在「云账号」页调整。"),
-    h("div", { class: "wel-cards wel-cards-2 stagger" }, cfCard.card, davCard.card),
-  );
-
-  // 同页切换：只改显隐，恢复卡的 busy 态与已建 DOM 全部保留；
-  // display none→有 会重放子元素的 page-in 入场动画，天然带过渡
-  function showStep(name) {
-    const provider = name === "provider";
-    stepMain.classList.toggle("off", provider);
-    stepProvider.classList.toggle("off", !provider);
-  }
 
   /* ---------- 组装页面 ---------- */
 
@@ -150,13 +104,12 @@ export function mount(root, ctx) {
       h("h1", { class: "wel-title" }, "欢迎使用 ", h("span", { class: "wel-brand" }, "GameSync")),
       h("p", { class: "wel-sub" }, "把每一份存档，稳稳放进你自己的云端。"),
       stepMain,
-      stepProvider,
     ),
     h(
       "p",
       { class: "wel-foot" },
       h("span", { class: "wel-foot-icon", html: icon("shield") }),
-      h("span", {}, "数据仅存本机与你自己的云端存储，不经第三方服务器。"),
+      h("span", {}, "数据仅存本机与你配置的 WebDAV 服务器。"),
     ),
   );
 

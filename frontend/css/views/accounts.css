@@ -1,5 +1,5 @@
 /* ============================================================
-   views/accounts.css —— 云账号票券墙（前缀 .acc-）
+   views/accounts.css —— WebDAV 连接票券墙（前缀 .acc-）
    签名视觉：撕票齿孔分隔线（radial-gradient 打孔 + 两侧半圆缺口）
    ============================================================ */
 
@@ -55,11 +55,11 @@
 }
 
 .acc-card.off {
-  opacity: 0.55;
+  opacity: 0.7;
 }
 
 .acc-card.off:hover {
-  opacity: 0.85;
+  opacity: 0.9;
 }
 
 .acc-card.verifying {
@@ -182,32 +182,6 @@
   border-bottom: none;
 }
 
-/* 细进度条：按 10GB 免费额度 */
-.acc-meter {
-  height: 4px;
-  margin: 2px 0 8px;
-  border-radius: var(--radius-full);
-  background: var(--paper-2);
-  overflow: hidden;
-}
-
-.acc-meter i {
-  display: block;
-  width: 0;
-  height: 100%;
-  border-radius: inherit;
-  background: var(--indigo-ink);
-  transition: width var(--t-slow) var(--ease);
-}
-
-.acc-meter.warn i {
-  background: var(--ochre);
-}
-
-.acc-meter.danger i {
-  background: var(--crimson);
-}
-
 /* 横幅：usageWarning（琥珀）/ lastError（绯红） */
 .acc-banner {
   display: flex;
@@ -253,18 +227,6 @@
   border-top: 1px solid var(--line-faint);
 }
 
-.acc-toggle {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  cursor: pointer;
-}
-
-.acc-toggle-text {
-  font-size: 12.5px;
-  color: var(--ink-2);
-}
-
 .acc-actions {
   display: flex;
   flex: none;
@@ -273,21 +235,7 @@
 
 /* ---------- 抽屉表单 ---------- */
 
-/* 新建首个账号的 provider 分段选择：铺满抽屉宽度 */
-.acc-provider-field {
-  margin-bottom: 18px;
-}
-
-.acc-provider-seg {
-  display: flex;
-  width: 100%;
-}
-
-.acc-provider-seg .seg-item {
-  flex: 1;
-}
-
-/* 字段组按 provider 显隐：隐藏组保留已填内容 */
+/* 已保存目标与新连接表单之间切换。 */
 .acc-fgroup-off {
   display: none;
 }
@@ -315,7 +263,7 @@
   color: var(--ink-2);
 }
 
-/* 编辑态的 provider 只读徽章靠右 */
+/* 编辑态的 WebDAV 徽章靠右。 */
 .acc-form-role .badge {
   margin-left: auto;
 }
@@ -378,10 +326,6 @@
   height: 15px;
 }
 
-.acc-form-check {
-  margin: 4px 0 22px;
-}
-
 .acc-form-foot {
   display: flex;
   justify-content: flex-end;
@@ -391,7 +335,7 @@
   border-top: 1px solid var(--line-faint);
 }
 
-/* ---------- 切换存储方式：目标选择 / 进度 ---------- */
+/* ---------- WebDAV 迁移：目标选择 / 进度 ---------- */
 
 .acc-switch-target {
   display: flex;
@@ -405,7 +349,7 @@
   background: var(--card-warm);
 }
 
-.acc-switch-provider {
+.acc-switch-kind {
   margin-top: 2px;
   font-size: 14px;
   font-weight: 600;
@@ -526,10 +470,6 @@
 
   .acc-foot {
     flex-wrap: wrap;
-  }
-
-  .acc-toggle-text {
-    white-space: nowrap;
   }
 
   .acc-actions {

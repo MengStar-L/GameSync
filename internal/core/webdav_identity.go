@@ -13,21 +13,18 @@ import (
 
 const webdavStableIDPrefix = "webdav-"
 
-// NormalizeWebdavAccount makes the remote namespace, rather than the device,
-// the identity source for a WebDAV storage connection.
-func NormalizeWebdavAccount(account CloudflareAccount) (CloudflareAccount, error) {
-	if AccountProvider(account) != ProviderWebdav {
-		return account, nil
-	}
+// NormalizeStorageAccount uses the canonical WebDAV namespace as the account identity.
+func NormalizeStorageAccount(account StorageAccount) (StorageAccount, error) {
 	canonicalURL, err := normalizeWebdavURL(account.WebdavURL)
 	if err != nil {
-		return CloudflareAccount{}, err
+		return StorageAccount{}, err
 	}
 	root := normalizeWebdavRoot(account.WebdavRoot)
-	hash := sha256.Sum256([]byte(canonicalURL + "\n" + root))
-	account.Provider = ProviderWebdav
+	username := strings.TrimSpace(account.WebdavUsername)
+	hash := sha256.Sum256([]byte(canonicalURL + "\n" + root + "\n" + username))
 	account.WebdavURL = canonicalURL
 	account.WebdavRoot = root
+	account.WebdavUsername = username
 	account.ID = webdavStableIDPrefix + hex.EncodeToString(hash[:])
 	return account, nil
 }
@@ -75,7 +72,7 @@ func normalizeWebdavRoot(raw string) string {
 	return root
 }
 
-func mergeSameWebdavAccount(current, candidate CloudflareAccount) CloudflareAccount {
+func mergeSameStorageAccount(current, candidate StorageAccount) StorageAccount {
 	merged := current
 	if candidate.CatalogUpdatedAt.After(merged.CatalogUpdatedAt) {
 		merged.Name = candidate.Name
@@ -87,9 +84,9 @@ func mergeSameWebdavAccount(current, candidate CloudflareAccount) CloudflareAcco
 	merged.VerificationState = credentials.VerificationState
 	merged.LastVerifiedAt = credentials.LastVerifiedAt
 	merged.LastError = credentials.LastError
-	merged.UsageWarning = credentials.UsageWarning
 	merged.UsedBytes = credentials.UsedBytes
 	merged.CredentialsBackedUp = credentials.CredentialsBackedUp
+	merged.CredentialRevision = credentials.CredentialRevision
 	merged.IsPrimary = merged.IsPrimary || candidate.IsPrimary
 	merged.Enabled = merged.Enabled || candidate.Enabled
 	if candidate.CatalogUpdatedAt.After(merged.CatalogUpdatedAt) {
@@ -98,7 +95,7 @@ func mergeSameWebdavAccount(current, candidate CloudflareAccount) CloudflareAcco
 	return merged
 }
 
-func preferredWebdavCredentials(current, candidate CloudflareAccount) CloudflareAccount {
+func preferredWebdavCredentials(current, candidate StorageAccount) StorageAccount {
 	currentHasPassword := strings.TrimSpace(current.WebdavPassword) != ""
 	candidateHasPassword := strings.TrimSpace(candidate.WebdavPassword) != ""
 	currentValid := currentHasPassword && current.VerificationState == "valid"
@@ -128,33 +125,47 @@ func timePointerAfter(candidate, current *time.Time) bool {
 	return current == nil || candidate.After(*current)
 }
 
-func (s *Store) normalizeWebdavAccountsLocked(now time.Time) map[string]string {
+func (s *Store) normalizeStorageAccountsLocked(now time.Time) map[string]string {
+	return s.normalizeStorageAccountsLockedWithMode(now, true)
+}
+
+func (s *Store) normalizeStorageAccountsLockedWithMode(now time.Time, localMigration bool) map[string]string {
 	aliases := map[string]string{}
 	if len(s.state.Accounts) == 0 {
 		return aliases
 	}
 	s.ensureTombstonesLocked()
-	next := make([]CloudflareAccount, 0, len(s.state.Accounts))
+	next := make([]StorageAccount, 0, len(s.state.Accounts))
 	byID := make(map[string]int, len(s.state.Accounts))
+	aliasTargets := make(map[string]string, len(s.state.Accounts))
+	aliasTimes := make(map[string]time.Time, len(s.state.Accounts))
+	ambiguousAliases := make(map[string]bool)
 	changed := false
 
 	for _, raw := range s.state.Accounts {
 		account := raw
-		if AccountProvider(account) == ProviderWebdav {
-			normalized, err := NormalizeWebdavAccount(account)
-			if err == nil {
-				account = normalized
-				if raw.ID != account.ID || raw.Provider != account.Provider ||
-					raw.WebdavURL != account.WebdavURL || raw.WebdavRoot != account.WebdavRoot {
-					changed = true
+		normalized, err := NormalizeStorageAccount(account)
+		if err == nil {
+			account = normalized
+			if raw.ID != account.ID || raw.WebdavURL != account.WebdavURL || raw.WebdavRoot != account.WebdavRoot || raw.WebdavUsername != account.WebdavUsername {
+				changed = true
+			}
+			legacyID := strings.TrimSpace(raw.ID)
+			if legacyID != "" && legacyID != account.ID {
+				if raw.CatalogUpdatedAt.After(aliasTimes[legacyID]) {
+					aliasTimes[legacyID] = raw.CatalogUpdatedAt
 				}
-				if strings.TrimSpace(raw.ID) != "" && raw.ID != account.ID {
-					aliases[raw.ID] = account.ID
+				if previous, ok := aliasTargets[legacyID]; ok && previous != account.ID {
+					delete(aliases, legacyID)
+					ambiguousAliases[legacyID] = true
+				} else if !ambiguousAliases[legacyID] {
+					aliasTargets[legacyID] = account.ID
+					aliases[legacyID] = account.ID
 				}
 			}
 		}
-		if index, ok := byID[account.ID]; ok && AccountProvider(account) == ProviderWebdav {
-			next[index] = mergeSameWebdavAccount(next[index], account)
+		if index, ok := byID[account.ID]; ok && strings.TrimSpace(account.ID) != "" {
+			next[index] = mergeSameStorageAccount(next[index], account)
 			changed = true
 			continue
 		}
@@ -170,16 +181,26 @@ func (s *Store) normalizeWebdavAccountsLocked(now time.Time) map[string]string {
 		s.repointAccountReferencesLocked(aliases)
 		for oldID := range aliases {
 			if oldID != "" {
-				s.state.Tombstones.Accounts[oldID] = now
+				deletedAt := aliasTimes[oldID]
+				if localMigration {
+					deletedAt = now
+				}
+				s.state.Tombstones.Accounts[oldID] = deletedAt
 			}
 		}
 	}
 	if s.repairCoverReferencesLocked() {
 		changed = true
 	}
-	for _, account := range s.state.Accounts {
-		delete(s.state.Tombstones.Accounts, account.ID)
+	if !localMigration {
+		return aliases
 	}
+	for _, account := range s.state.Accounts {
+		if deletedAt, deleted := s.state.Tombstones.Accounts[account.ID]; deleted && account.CatalogUpdatedAt.After(deletedAt) {
+			delete(s.state.Tombstones.Accounts, account.ID)
+		}
+	}
+
 	primaryID := ""
 	for _, account := range s.state.Accounts {
 		if account.IsPrimary {
@@ -197,9 +218,6 @@ func (s *Store) normalizeWebdavAccountsLocked(now time.Time) map[string]string {
 	}
 	for index := range s.state.Accounts {
 		account := &s.state.Accounts[index]
-		if AccountProvider(*account) != ProviderWebdav {
-			continue
-		}
 		if account.ID == primaryID {
 			if account.LastError == msgWebdavDifferentNamespace {
 				account.LastError = ""
@@ -216,7 +234,10 @@ func (s *Store) normalizeWebdavAccountsLocked(now time.Time) map[string]string {
 	}
 	if changed {
 		for index := range s.state.Accounts {
-			if AccountProvider(s.state.Accounts[index]) == ProviderWebdav && s.state.Accounts[index].CatalogUpdatedAt.Before(now) {
+			if s.accountDeletedByTombstoneLocked(s.state.Accounts[index]) {
+				continue
+			}
+			if s.state.Accounts[index].CatalogUpdatedAt.Before(now) {
 				s.state.Accounts[index].CatalogUpdatedAt = now
 			}
 		}
@@ -235,29 +256,40 @@ func repointedAccountID(value string, aliases map[string]string) string {
 func repointedCoverReference(value string, aliases map[string]string) string {
 	trimmed := strings.TrimSpace(value)
 	parsed, err := url.Parse(trimmed)
-	if err != nil || !strings.EqualFold(parsed.Scheme, "r2cover") {
+	if err != nil || !isCoverReferenceScheme(parsed.Scheme) {
 		return value
 	}
-	replacement := aliases[strings.TrimSpace(parsed.Host)]
-	if replacement == "" {
-		return value
+	accountID := strings.TrimSpace(parsed.Host)
+	if replacement := aliases[accountID]; replacement != "" {
+		accountID = replacement
 	}
-	parsed.Host = replacement
-	return parsed.String()
+	return remoteCoverReference(accountID, strings.Trim(strings.TrimSpace(parsed.Path), "/"))
 }
 
 func canonicalCoverReference(value string, accountID string, objectKey string) string {
 	accountID = strings.TrimSpace(accountID)
 	objectKey = strings.Trim(strings.TrimSpace(objectKey), "/")
 	parsed, err := url.Parse(strings.TrimSpace(value))
-	if err != nil || !strings.EqualFold(parsed.Scheme, "r2cover") || accountID == "" || objectKey == "" {
+	if err != nil || !isCoverReferenceScheme(parsed.Scheme) || accountID == "" || objectKey == "" {
 		return value
 	}
-	if strings.Trim(strings.TrimSpace(parsed.Path), "/") != objectKey || strings.TrimSpace(parsed.Host) == accountID {
+	if strings.Trim(strings.TrimSpace(parsed.Path), "/") != objectKey {
 		return value
 	}
-	parsed.Host = accountID
-	return parsed.String()
+	return remoteCoverReference(accountID, objectKey)
+}
+
+func isCoverReferenceScheme(scheme string) bool {
+	scheme = strings.ToLower(strings.TrimSpace(scheme))
+	return scheme == strings.TrimSuffix(coverReferenceScheme, "://")
+}
+
+func coverReferenceUsesAccount(value, accountID string) bool {
+	parsed, err := url.Parse(strings.TrimSpace(value))
+	if err != nil || !isCoverReferenceScheme(parsed.Scheme) {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(parsed.Hostname()), strings.TrimSpace(accountID))
 }
 
 func repairGameCoverReferences(game *Game) bool {
@@ -297,6 +329,22 @@ func (s *Store) repointAccountReferencesLocked(aliases map[string]string) {
 	}
 	for index := range s.state.Activities {
 		s.state.Activities[index].AccountID = repointedAccountID(s.state.Activities[index].AccountID, aliases)
+	}
+	for index := range s.state.PendingGameCleanups {
+		cleanup := &s.state.PendingGameCleanups[index]
+		cleanup.CatalogAccountID = repointedAccountID(cleanup.CatalogAccountID, aliases)
+		cleanup.StorageAccountID = repointedAccountID(cleanup.StorageAccountID, aliases)
+		cleanup.CoverAccountID = repointedAccountID(cleanup.CoverAccountID, aliases)
+		for backupIndex := range cleanup.BackupAccountIDs {
+			cleanup.BackupAccountIDs[backupIndex] = repointedAccountID(cleanup.BackupAccountIDs[backupIndex], aliases)
+		}
+		if len(cleanup.BackupObjectsCleared) > 0 {
+			repointed := make(map[string]bool, len(cleanup.BackupObjectsCleared))
+			for accountID, cleared := range cleanup.BackupObjectsCleared {
+				repointed[repointedAccountID(accountID, aliases)] = repointed[repointedAccountID(accountID, aliases)] || cleared
+			}
+			cleanup.BackupObjectsCleared = repointed
+		}
 	}
 	if s.state.LastStorageHandoff != nil {
 		s.state.LastStorageHandoff.SourceAccountID = repointedAccountID(s.state.LastStorageHandoff.SourceAccountID, aliases)
@@ -351,14 +399,14 @@ func (s *Store) AccountAliases() map[string]string {
 func NormalizeRemoteCatalogWebdavIdentities(catalog RemoteCatalog, now time.Time) (RemoteCatalog, map[string]string) {
 	temporary := &Store{
 		state: AppState{
-			Accounts:           append([]CloudflareAccount(nil), catalog.Accounts...),
+			Accounts:           append([]StorageAccount(nil), catalog.Accounts...),
 			Games:              append([]Game(nil), catalog.Games...),
 			Tombstones:         catalog.Tombstones,
 			LastStorageHandoff: catalog.Handoff,
 		},
 		accountAliases: map[string]string{},
 	}
-	aliases := temporary.normalizeWebdavAccountsLocked(now)
+	aliases := temporary.normalizeStorageAccountsLockedWithMode(now, false)
 	catalog.Accounts = temporary.state.Accounts
 	catalog.Games = temporary.state.Games
 	catalog.Tombstones = temporary.state.Tombstones

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -91,6 +92,38 @@ func TestBuildIncrementalManifestDirtyHashesOnlyChangedPath(t *testing.T) {
 	if result.Files["unchanged.sav"].SHA256 != previous["unchanged.sav"].SHA256 ||
 		result.Files["changed.sav"].SHA256 != testSHA256([]byte("new-content")) {
 		t.Fatalf("files = %+v", result.Files)
+	}
+}
+
+func TestIncrementalManifestRehashesDirtyFileWithMatchingMetadata(t *testing.T) {
+	root := t.TempDir()
+	filePath := filepath.Join(root, "profile.dat")
+	stamp := time.Unix(1_700_000_000, 0)
+	if err := os.WriteFile(filePath, []byte("AAAA"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(filePath, stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
+	previous := map[string]DeviceIndexFile{
+		"profile.dat": {Size: 4, ModifiedAt: stamp.UTC(), SHA256: testSHA256([]byte("AAAA"))},
+	}
+	if err := os.WriteFile(filePath, []byte("BBBB"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(filePath, stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
+
+	result, err := BuildIncrementalManifest(root, nil, nil, previous, ScanStateDirty, []string{"profile.dat"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := result.Files["profile.dat"].SHA256; got != testSHA256([]byte("BBBB")) {
+		t.Fatalf("dirty file hash = %q, want current content hash", got)
+	}
+	if result.Stats.HashedFiles != 1 || result.Stats.ReusedFiles != 0 {
+		t.Fatalf("dirty build stats = %+v", result.Stats)
 	}
 }
 
@@ -192,6 +225,41 @@ func TestBuildIncrementalManifestRebuildReusesMetadataMatches(t *testing.T) {
 	}
 	if _, exists := result.Files["removed.sav"]; exists {
 		t.Fatal("removed file survived rebuild")
+	}
+}
+
+func TestIncrementalManifestPeriodicFullHashDoesNotReuseMatchingMetadata(t *testing.T) {
+	root := t.TempDir()
+	filePath := filepath.Join(root, "profile.dat")
+	stamp := time.Unix(1_700_000_000, 0)
+	if err := os.WriteFile(filePath, []byte("AAAA"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(filePath, stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
+	previous := map[string]DeviceIndexFile{
+		"profile.dat": {Size: 4, ModifiedAt: stamp.UTC(), SHA256: strings.Repeat("a", 64)},
+	}
+	if err := os.WriteFile(filePath, []byte("BBBB"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(filePath, stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
+
+	result, err := NewIncrementalManifestBuilder().BuildWithOptions(
+		root, nil, nil, previous, ScanStateRebuild, nil,
+		IncrementalManifestOptions{ForceFullHash: true},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := result.Files["profile.dat"].SHA256; got != testSHA256([]byte("BBBB")) {
+		t.Fatalf("periodic verification hash = %q, want current content hash", got)
+	}
+	if result.Stats.HashedFiles != 1 || result.Stats.ReusedFiles != 0 {
+		t.Fatalf("periodic build stats = %+v", result.Stats)
 	}
 }
 

@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-const PortableBackupFormatVersion = 2
+const PortableBackupFormatVersion = 3
 
 type PortableBackup struct {
 	FormatVersion int       `json:"formatVersion"`
@@ -35,10 +35,7 @@ func DecodePortableBackup(data []byte) (AppState, error) {
 
 	var state AppState
 	if header.FormatVersion == nil {
-		if err := json.Unmarshal(data, &state); err != nil {
-			return AppState{}, fmt.Errorf("解析旧版配置备份失败: %w", err)
-		}
-		return state, nil
+		return AppState{}, fmt.Errorf("不支持未标注版本的旧配置备份")
 	}
 	if *header.FormatVersion != PortableBackupFormatVersion {
 		return AppState{}, fmt.Errorf("不支持的配置备份版本: %d", *header.FormatVersion)
@@ -57,6 +54,9 @@ func clearPortableMachinePaths(state *AppState) {
 		return
 	}
 	clearPortableGamePaths(state.Games)
+	// Cleanup journals are device-local transactions tied to locally available
+	// WebDAV credentials and retry workers; they must not migrate via exports.
+	state.PendingGameCleanups = nil
 	state.Preferences.DefaultInstallDir = ""
 	state.Preferences.DefaultSaveDir = ""
 	state.Preferences.DefaultSteamInstallDir = ""

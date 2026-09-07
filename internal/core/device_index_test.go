@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -120,6 +121,126 @@ func TestDeviceIndexStoreGameLifecycle(t *testing.T) {
 	}
 }
 
+func TestCommitGameSnapshotPreservesChangesArrivingAfterSnapshot(t *testing.T) {
+	store, err := NewDeviceIndexStore(t.TempDir(), "device-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ConfigureGame("game-1", filepath.Join(t.TempDir(), "save"), nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CommitGame("game-1", 0, "baseline", SyncManifest{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MarkDirty("game-1", "profile.dat"); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, ok := store.Game("game-1")
+	if !ok {
+		t.Fatal("configured game is missing from index")
+	}
+	if err := store.MarkDirty("game-1", "late.dat"); err != nil {
+		t.Fatal(err)
+	}
+
+	manifest := SyncManifest{Files: []ManifestFile{{
+		Path: "profile.dat", Size: 1, SHA256: strings.Repeat("a", 64),
+	}}}
+	committed, err := store.CommitGameSnapshot(
+		"game-1", snapshot.ChangeGeneration, snapshot.DirtyPaths,
+		1, "remote-manifest-hash", manifest,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if committed.ScanState != ScanStateDirty || !containsString(committed.DirtyPaths, "late.dat") {
+		t.Fatalf("late event was consumed: %+v", committed)
+	}
+}
+
+func TestCommitGameSnapshotKeepsSyncedFilesWhileDirtyWorkRemains(t *testing.T) {
+	store, err := NewDeviceIndexStore(t.TempDir(), "device-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	configured, err := store.ConfigureGame("game-1", filepath.Join(t.TempDir(), "save"), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseline := SyncManifest{Files: []ManifestFile{{Path: "profile.dat", Size: 1, SHA256: strings.Repeat("a", 64)}}}
+	if _, err := store.CommitGameSnapshot("game-1", configured.ChangeGeneration, nil, 1, "baseline", baseline); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MarkDirty("game-1", "profile.dat"); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, _ := store.Game("game-1")
+	if err := store.MarkDirty("game-1", "late.dat"); err != nil {
+		t.Fatal(err)
+	}
+	merged := SyncManifest{Files: []ManifestFile{
+		{Path: "profile.dat", Size: 1, SHA256: strings.Repeat("b", 64)},
+		{Path: "remote.dat", Size: 1, SHA256: strings.Repeat("c", 64)},
+	}}
+	committed, err := store.CommitGameSnapshot("game-1", snapshot.ChangeGeneration, snapshot.DirtyPaths, 2, "merged", merged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if committed.ScanState != ScanStateDirty || len(committed.Files) != 2 || committed.Files["remote.dat"].SHA256 == "" {
+		t.Fatalf("synced files were lost while preserving dirty work: %+v", committed)
+	}
+}
+
+func TestCommitGameSnapshotDoesNotReplaceCacheAfterSavePathChange(t *testing.T) {
+	store, err := NewDeviceIndexStore(t.TempDir(), "device-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstPath := filepath.Join(t.TempDir(), "first")
+	configured, err := store.ConfigureGame("game-1", firstPath, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CommitGame("game-1", 0, "baseline", SyncManifest{}); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, _ := store.Game("game-1")
+	if snapshot.ChangeGeneration != configured.ChangeGeneration {
+		t.Fatalf("unexpected baseline generation: configured=%d snapshot=%d", configured.ChangeGeneration, snapshot.ChangeGeneration)
+	}
+	secondPath := filepath.Join(t.TempDir(), "second")
+	if _, err := store.ConfigureGame("game-1", secondPath, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	manifest := SyncManifest{Files: []ManifestFile{{
+		Path: "profile.dat", Size: 1, SHA256: strings.Repeat("a", 64),
+	}}}
+	committed, err := store.CommitGameSnapshotWithOptions(
+		"game-1", snapshot.ChangeGeneration, snapshot.DirtyPaths,
+		1, "remote-manifest-hash", manifest,
+		DeviceIndexCommitOptions{FullHash: true},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if committed.ScanState != ScanStateRebuild || committed.SavePath != secondPath {
+		t.Fatalf("changed configuration was not preserved: %+v", committed)
+	}
+	if len(committed.Files) != 0 || !committed.LastFullHashAt.IsZero() {
+		t.Fatalf("old-path scan polluted new-path cache: %+v", committed)
+	}
+}
+
+func containsString(values []string, target string) bool {
+	for _, value := range values {
+		if value == target {
+			return true
+		}
+	}
+	return false
+}
+
 func TestDeviceIndexStoreConfigureScopesRebuildAndClearsFilesWithoutSavePath(t *testing.T) {
 	store, err := NewDeviceIndexStore(t.TempDir(), "device-1")
 	if err != nil {
@@ -188,6 +309,47 @@ func TestDeviceIndexStoreQuarantinesInvalidIndexes(t *testing.T) {
 				t.Fatalf("invalid index remains active: %v", err)
 			}
 		})
+	}
+}
+
+func TestDeviceIndexStoreMigratesVersionOneWithoutTrustingOldHashesAsFullyVerified(t *testing.T) {
+	dataDir := t.TempDir()
+	indexDir := filepath.Join(dataDir, "indexes")
+	if err := os.MkdirAll(indexDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	indexPath := filepath.Join(indexDir, "device-index.json")
+	content := `{"version":1,"deviceId":"device-1","games":{"game-1":{"scanState":"clean","files":{"profile.dat":{"size":4,"sha256":"aaaa"}}}}}`
+	if err := os.WriteFile(indexPath, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := NewDeviceIndexStore(dataDir, "device-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	indexed, ok := store.Game("game-1")
+	if !ok || store.Clone().Version != DeviceIndexVersion {
+		t.Fatalf("migrated index = %+v", store.Clone())
+	}
+	if indexed.ChangeGeneration == 0 || !indexed.LastFullHashAt.IsZero() {
+		t.Fatalf("migrated game verification state = %+v", indexed)
+	}
+	if matches, err := filepath.Glob(indexPath + ".invalid-*"); err != nil || len(matches) != 0 {
+		t.Fatalf("valid v1 index was quarantined: matches=%v err=%v", matches, err)
+	}
+}
+
+func TestDeviceIndexVersionTwoDiscardsUnverifiedManifestToken(t *testing.T) {
+	index := DeviceIndex{Version: 2, DeviceID: "device-1", Games: map[string]DeviceGameIndex{
+		"game-1": {ScanState: ScanStateClean, RemoteVersion: 2, RemoteManifestToken: "etag:v3", LastFullHashAt: time.Now()},
+	}}
+	if err := normalizeAndValidateDeviceIndex(&index, "device-1"); err != nil {
+		t.Fatal(err)
+	}
+	game := index.Games["game-1"]
+	if index.Version != DeviceIndexVersion || game.RemoteManifestToken != "" || !game.LastFullHashAt.IsZero() || game.RemoteVersion != 2 {
+		t.Fatalf("legacy token survived migration: %+v", index)
 	}
 }
 

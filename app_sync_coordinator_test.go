@@ -2,8 +2,12 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -49,6 +53,17 @@ type manifestConflictOnceCatalogStore struct {
 	saveCalls int
 }
 
+type manifestSaveHookCatalogStore struct {
+	*countingCatalogStore
+	once sync.Once
+	hook func()
+}
+
+func (c *manifestSaveHookCatalogStore) SaveRemoteManifestIfVersion(ctx context.Context, record core.RemoteManifestRecord, expectedVersion int) error {
+	c.once.Do(c.hook)
+	return c.countingCatalogStore.SaveRemoteManifestIfVersion(ctx, record, expectedVersion)
+}
+
 func (c *manifestConflictOnceCatalogStore) SaveRemoteManifestIfVersion(ctx context.Context, record core.RemoteManifestRecord, expectedVersion int) error {
 	c.mu.Lock()
 	c.saveCalls++
@@ -66,6 +81,54 @@ func (c *manifestConflictOnceCatalogStore) manifestSaveCount() int {
 	return c.saveCalls
 }
 
+type failFirstCatalogLoadStore struct {
+	*countingCatalogStore
+	mu        sync.Mutex
+	loadCalls int
+	saveCalls int
+}
+
+type catalogConflictOnceStore struct {
+	*countingCatalogStore
+	once sync.Once
+	hook func()
+}
+
+func (c *catalogConflictOnceStore) SaveRemoteCatalogIfRevision(
+	ctx context.Context,
+	catalog core.RemoteCatalog,
+	credentials map[string]core.EncryptedCredentialBlob,
+	device core.DeviceInfo,
+	expected int64,
+) (int64, error) {
+	c.once.Do(c.hook)
+	return c.countingCatalogStore.SaveRemoteCatalogIfRevision(ctx, catalog, credentials, device, expected)
+}
+
+func (c *failFirstCatalogLoadStore) LoadRemoteCatalog(ctx context.Context) (core.RemoteCatalog, map[string]core.EncryptedCredentialBlob, error) {
+	c.mu.Lock()
+	c.loadCalls++
+	call := c.loadCalls
+	c.mu.Unlock()
+	if call == 1 {
+		return core.RemoteCatalog{}, nil, errors.New("catalog pull unavailable")
+	}
+	return c.countingCatalogStore.LoadRemoteCatalog(ctx)
+}
+
+func (c *failFirstCatalogLoadStore) SaveRemoteCatalog(ctx context.Context, catalog core.RemoteCatalog, credentials map[string]core.EncryptedCredentialBlob, device core.DeviceInfo) (int64, error) {
+	c.mu.Lock()
+	c.saveCalls++
+	c.mu.Unlock()
+	return c.countingCatalogStore.SaveRemoteCatalog(ctx, catalog, credentials, device)
+}
+
+func (c *failFirstCatalogLoadStore) callCounts() (loads int, saves int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.loadCalls, c.saveCalls
+}
+
 func newSyncCoordinatorFixture(t *testing.T) (*App, *core.Store, *countingCatalogStore, *migrationObjectStore) {
 	t.Helper()
 	dataDir := t.TempDir()
@@ -73,10 +136,9 @@ func newSyncCoordinatorFixture(t *testing.T) (*App, *core.Store, *countingCatalo
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.UpsertAccount(core.CloudflareAccount{
+	if _, err := store.UpsertAccount(core.StorageAccount{
 		ID: "primary", Name: "Primary", Enabled: true, IsPrimary: true,
-		AccountID: "account", APIToken: "token", D1DatabaseID: "database",
-		R2Bucket: "bucket", R2AccessKeyID: "key", R2SecretAccessKey: "secret",
+		WebdavURL: "https://dav.example.test", WebdavUsername: "user", WebdavPassword: "password",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -85,8 +147,8 @@ func newSyncCoordinatorFixture(t *testing.T) (*App, *core.Store, *countingCatalo
 	app := NewApp()
 	app.store = store
 	app.baseDir = dataDir
-	app.catalogStoreFn = func(core.CloudflareAccount) (core.CatalogStore, error) { return catalog, nil }
-	app.objectStoreFn = func(context.Context, core.CloudflareAccount) (core.ObjectStore, error) { return objects, nil }
+	app.catalogStoreFn = func(core.StorageAccount) (core.CatalogStore, error) { return catalog, nil }
+	app.objectStoreFn = func(context.Context, core.StorageAccount) (core.ObjectStore, error) { return objects, nil }
 	t.Cleanup(app.closeSyncTracking)
 	return app, store, catalog, objects
 }
@@ -105,6 +167,94 @@ func addSyncCoordinatorGame(t *testing.T, store *core.Store, gameID string, cont
 		t.Fatal(err)
 	}
 	return game
+}
+
+func TestSyncTargetsExcludeManagementDisabledGames(t *testing.T) {
+	app, store, catalog, _ := newSyncCoordinatorFixture(t)
+	active := addSyncCoordinatorGame(t, store, "managed", "active-save")
+	archived := addSyncCoordinatorGame(t, store, "archived", "archived-save")
+	archived.ManagementDisabled = true
+	if _, err := store.UpsertGame(archived); err != nil {
+		t.Fatal(err)
+	}
+
+	targets, err := app.syncTargets(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(targets) != 1 || targets[0].GameID != active.ID {
+		t.Fatalf("batch targets = %+v, want only managed game", targets)
+	}
+	if _, err := app.syncTargets([]core.SyncRunRequest{{GameID: archived.ID}}); err == nil {
+		t.Fatal("explicit sync accepted management-disabled game")
+	}
+
+	result, _ := app.syncSaveForCoordinator(core.SyncRunRequest{GameID: archived.ID}, false)
+	if result.Status != "skipped" {
+		t.Fatalf("late archived sync status = %q, want skipped", result.Status)
+	}
+	if catalog.manifestLoadCount(archived.ID) != 0 {
+		t.Fatalf("late archived sync loaded remote manifest %d times", catalog.manifestLoadCount(archived.ID))
+	}
+}
+
+func TestRefreshGameSyncTrackingRemovesManagementDisabledGame(t *testing.T) {
+	app, store, _, _ := newSyncCoordinatorFixture(t)
+	game := addSyncCoordinatorGame(t, store, "tracking-archived", "save")
+	if err := app.refreshGameSyncTracking(game, true); err != nil {
+		t.Fatal(err)
+	}
+	index, err := app.ensureDeviceIndex()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := index.Game(game.ID); !ok {
+		t.Fatal("managed game was not configured in device index")
+	}
+
+	game.ManagementDisabled = true
+	if err := app.refreshGameSyncTracking(game, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := index.Game(game.ID); ok {
+		t.Fatal("management-disabled game remained in device index")
+	}
+}
+
+func TestRefreshAllSyncTrackingContinuesAfterPerGameFailure(t *testing.T) {
+	app, store, _, _ := newSyncCoordinatorFixture(t)
+	missingPath := filepath.Join(store.DataDir(), "missing-save")
+	if _, err := store.UpsertGame(core.Game{ID: "broken", Name: "Broken", SavePath: missingPath}); err != nil {
+		t.Fatal(err)
+	}
+	valid := addSyncCoordinatorGame(t, store, "valid", "before")
+
+	err := app.startSyncTracking()
+	if err == nil || !strings.Contains(err.Error(), "broken") {
+		t.Fatalf("tracking refresh error = %v", err)
+	}
+	index, err := app.ensureDeviceIndex()
+	if err != nil {
+		t.Fatal(err)
+	}
+	indexed, ok := index.Game(valid.ID)
+	if !ok || indexed.ScanState != core.ScanStateRebuild {
+		t.Fatalf("valid game was skipped after earlier tracking failure: %+v, exists=%v", indexed, ok)
+	}
+	generation := indexed.ChangeGeneration
+	if err := os.WriteFile(filepath.Join(valid.SavePath, "profile.dat"), []byte("after"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		current, exists := index.Game(valid.ID)
+		if exists && current.ChangeGeneration > generation {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	current, _ := index.Game(valid.ID)
+	t.Fatalf("valid game was not registered with the save tracker: before=%d after=%d", generation, current.ChangeGeneration)
 }
 
 func TestRunSyncAllIncludesPathlessGamesAndCleanShortCircuits(t *testing.T) {
@@ -165,6 +315,149 @@ func TestRunSyncAllIncludesPathlessGamesAndCleanShortCircuits(t *testing.T) {
 	}
 	if objects.putCount != putsAfterFirst {
 		t.Fatalf("clean sync wrote objects: before=%d after=%d", putsAfterFirst, objects.putCount)
+	}
+}
+
+func TestRunSyncPreservesDirtyEventArrivingBeforeIndexCommit(t *testing.T) {
+	app, store, catalog, _ := newSyncCoordinatorFixture(t)
+	game := addSyncCoordinatorGame(t, store, "late-dirty", "baseline")
+	hookedCatalog := &manifestSaveHookCatalogStore{countingCatalogStore: catalog}
+	hookedCatalog.hook = func() {
+		index, err := app.ensureDeviceIndex()
+		if err != nil {
+			t.Errorf("ensure device index in hook: %v", err)
+			return
+		}
+		if err := index.MarkDirty(game.ID, "late.dat"); err != nil {
+			t.Errorf("mark late dirty path: %v", err)
+		}
+	}
+	app.catalogStoreFn = func(core.StorageAccount) (core.CatalogStore, error) {
+		return hookedCatalog, nil
+	}
+
+	result, _ := app.syncSaveForCoordinator(core.SyncRunRequest{GameID: game.ID}, false)
+	if result.Status != "success" {
+		t.Fatalf("sync result = %+v", result)
+	}
+	index, err := app.ensureDeviceIndex()
+	if err != nil {
+		t.Fatal(err)
+	}
+	indexed, ok := index.Game(game.ID)
+	if !ok || indexed.ScanState == core.ScanStateClean {
+		t.Fatalf("late event was consumed by sync commit: %+v", indexed)
+	}
+}
+
+func TestRunSyncPeriodicFullHashFindsMatchingMetadataRewrite(t *testing.T) {
+	app, store, _, _ := newSyncCoordinatorFixture(t)
+	game := addSyncCoordinatorGame(t, store, "periodic-rewrite", "BBBB")
+	index, err := app.ensureDeviceIndex()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := index.ConfigureGame(game.ID, game.SavePath, game.Sync.IncludePatterns, game.Sync.ExcludePatterns); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(filepath.Join(game.SavePath, "profile.dat"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale := core.SyncManifest{Files: []core.ManifestFile{{
+		Path: "profile.dat", Size: info.Size(), ModifiedAt: info.ModTime().UTC(), SHA256: fmt.Sprintf("%064x", 1),
+	}}}
+	if _, err := index.CommitGame(game.ID, 0, stale.Hash, stale); err != nil {
+		t.Fatal(err)
+	}
+
+	result, stats := app.syncSaveForCoordinator(core.SyncRunRequest{GameID: game.ID}, false)
+	if result.Status != "success" || stats.HashedFiles != 1 || stats.EnumeratedGames != 1 {
+		t.Fatalf("periodic verification result=%+v stats=%+v", result, stats)
+	}
+	expected := fmt.Sprintf("%x", sha256.Sum256([]byte("BBBB")))
+	indexed, _ := index.Game(game.ID)
+	if indexed.LastFullHashAt.IsZero() || indexed.Files["profile.dat"].SHA256 != expected {
+		t.Fatalf("periodic verification index = %+v", indexed)
+	}
+}
+
+func TestRunSyncAllDoesNotPushCatalogAfterPullFailure(t *testing.T) {
+	app, store, catalog, _ := newSyncCoordinatorFixture(t)
+	failingCatalog := &failFirstCatalogLoadStore{countingCatalogStore: catalog}
+	app.catalogStoreFn = func(core.StorageAccount) (core.CatalogStore, error) {
+		return failingCatalog, nil
+	}
+	game := addSyncCoordinatorGame(t, store, "pull-failure", "save-data")
+	if err := store.MarkCatalogSynced(0); err != nil {
+		t.Fatal(err)
+	}
+
+	result, err := app.RunSyncAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Catalog.Status != "failed" || result.Catalog.Message != "catalog pull unavailable" {
+		t.Fatalf("catalog result = %+v", result.Catalog)
+	}
+	if len(result.Saves) != 1 || result.Saves[0].GameID != game.ID || result.Saves[0].Status != "success" {
+		t.Fatalf("save sync did not continue after catalog pull failure: %+v", result.Saves)
+	}
+	loads, saves := failingCatalog.callCounts()
+	if loads != 1 {
+		t.Fatalf("catalog load calls = %d, want only the failed pull", loads)
+	}
+	if saves != 0 {
+		t.Fatalf("catalog save calls = %d, want none after a failed pull", saves)
+	}
+	state := store.Snapshot()
+	if !state.CatalogSync.Dirty || state.CatalogSync.LastError != "catalog pull unavailable" {
+		t.Fatalf("catalog retry state = %+v", state.CatalogSync)
+	}
+}
+
+func TestSyncRemoteCatalogMergesConcurrentTombstoneBeforeConditionalRetry(t *testing.T) {
+	app, store, catalog, _ := newSyncCoordinatorFixture(t)
+	game := addSyncCoordinatorGame(t, store, "concurrent-delete", "save-data")
+	initial := store.Snapshot()
+	catalog.catalog = core.RemoteCatalog{Accounts: initial.Accounts, Games: []core.Game{game}}
+	catalog.revision = 1
+	if err := store.MarkCatalogSynced(1); err != nil {
+		t.Fatal(err)
+	}
+
+	conflicting := &catalogConflictOnceStore{countingCatalogStore: catalog}
+	conflicting.hook = func() {
+		deletedAt := time.Now().Add(time.Minute)
+		if _, err := catalog.SaveRemoteCatalog(context.Background(), core.RemoteCatalog{
+			Accounts: initial.Accounts,
+			Games:    []core.Game{},
+			Tombstones: core.CatalogTombstones{
+				Games: map[string]time.Time{game.ID: deletedAt},
+			},
+		}, nil, initial.Device); err != nil {
+			t.Fatalf("inject concurrent tombstone: %v", err)
+		}
+	}
+	app.catalogStoreFn = func(core.StorageAccount) (core.CatalogStore, error) { return conflicting, nil }
+
+	if err := app.syncRemoteCatalog(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := findGame(store.Snapshot(), game.ID); err == nil {
+		t.Fatal("concurrent remote tombstone was not merged locally")
+	}
+	remote, _, err := catalog.LoadRemoteCatalog(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := remote.Tombstones.Games[game.ID]; !ok {
+		t.Fatalf("concurrent tombstone was overwritten: %+v", remote.Tombstones)
+	}
+	for _, remoteGame := range remote.Games {
+		if remoteGame.ID == game.ID {
+			t.Fatalf("deleted game was resurrected remotely: %+v", remote.Games)
+		}
 	}
 }
 
@@ -271,7 +564,7 @@ func TestRunSyncAllContinuesAfterObjectUploadFailure(t *testing.T) {
 func TestRunSyncAllRetriesRemoteManifestConflict(t *testing.T) {
 	app, store, catalog, objects := newSyncCoordinatorFixture(t)
 	retryingCatalog := &manifestConflictOnceCatalogStore{countingCatalogStore: catalog}
-	app.catalogStoreFn = func(core.CloudflareAccount) (core.CatalogStore, error) {
+	app.catalogStoreFn = func(core.StorageAccount) (core.CatalogStore, error) {
 		return retryingCatalog, nil
 	}
 	game := addSyncCoordinatorGame(t, store, "retry-game", "retry-save")

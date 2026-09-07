@@ -25,6 +25,7 @@ New-Item -ItemType Directory -Force -Path $staging | Out-Null
 
 Copy-Item -LiteralPath $appExe -Destination (Join-Path $staging "GameSync.exe") -Force
 Copy-Item -LiteralPath $updaterExe -Destination (Join-Path $staging "gamesync-updater.exe") -Force
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot "../THIRD_PARTY_NOTICES.md") -Destination (Join-Path $staging "THIRD_PARTY_NOTICES.md") -Force
 
 $zipName = "GameSync-v$Version-$Platform.zip"
 $zipPath = Join-Path $OutputDir $zipName

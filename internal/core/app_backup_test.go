@@ -13,8 +13,7 @@ import (
 
 func portableBackupFixture(t *testing.T) AppState {
 	t.Helper()
-	account, err := NormalizeWebdavAccount(CloudflareAccount{
-		Provider:       ProviderWebdav,
+	account, err := NormalizeStorageAccount(StorageAccount{
 		WebdavURL:      "https://dav.example.com/root",
 		WebdavRoot:     "GameSync",
 		WebdavUsername: "user",
@@ -27,9 +26,10 @@ func portableBackupFixture(t *testing.T) AppState {
 	}
 	return AppState{
 		Device:   DeviceInfo{ID: "old-device", Name: "old", Platform: "windows/amd64"},
-		Accounts: []CloudflareAccount{account},
+		Accounts: []StorageAccount{account},
 		Games: []Game{{
 			ID: "game-1", Name: "Game", InstallPath: `C:\Games\Game`, SavePath: `C:\Saves\Game`,
+			SteamAppID: "12345", ManagementDisabled: true, SteamIntegrationUpdatedAt: time.Unix(25, 0).UTC(),
 			CoverLocalPath: `C:\covers\1.jpg`, CoverCloudKey: "covers/game-1.jpg",
 			BackupLocations:       map[string]string{"save.zip": account.ID},
 			LaunchRestoreOverride: &LaunchRestoreOverride{Filename: "manual.zip", Active: true},
@@ -91,23 +91,21 @@ func TestPortableBackupIncludesSecretsAndExcludesMachinePaths(t *testing.T) {
 	if decoded.Games[0].BackupLocations["save.zip"] == "" || len(decoded.Activities) != 1 || len(decoded.Tombstones.Games) != 1 {
 		t.Fatalf("decoded backup lost non-path state: %+v", decoded)
 	}
+	if decoded.Games[0].SteamAppID != "12345" || !decoded.Games[0].ManagementDisabled || !decoded.Games[0].SteamIntegrationUpdatedAt.Equal(time.Unix(25, 0).UTC()) {
+		t.Fatalf("decoded backup lost Steam integration state: %+v", decoded.Games[0])
+	}
 	if decoded.Preferences.GameCardMode != GameCardModeOverlayPersistent || decoded.Preferences.GameCardModeUpdatedAt.IsZero() {
 		t.Fatalf("decoded backup lost game card mode: %+v", decoded.Preferences)
 	}
 }
 
-func TestDecodePortableBackupAcceptsLegacyAppState(t *testing.T) {
-	want := portableBackupFixture(t)
-	data, err := json.Marshal(want)
+func TestDecodePortableBackupRejectsLegacyAppState(t *testing.T) {
+	data, err := json.Marshal(portableBackupFixture(t))
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := DecodePortableBackup(data)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.Device.ID != want.Device.ID || got.Accounts[0].WebdavPassword != "dav-secret" {
-		t.Fatalf("legacy backup did not decode: %+v", got)
+	if _, err := DecodePortableBackup(data); err == nil || !strings.Contains(err.Error(), "旧配置备份") {
+		t.Fatalf("legacy backup error = %v", err)
 	}
 }
 

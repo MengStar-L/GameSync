@@ -27,6 +27,10 @@ type IncrementalManifestResult struct {
 	Stats    IncrementalManifestStats   `json:"stats"`
 }
 
+type IncrementalManifestOptions struct {
+	ForceFullHash bool
+}
+
 type IncrementalManifestBuilder struct {
 	walkDir  func(string, fs.WalkDirFunc) error
 	stat     func(string) (fs.FileInfo, error)
@@ -54,6 +58,20 @@ func BuildIncrementalManifest(
 	return NewIncrementalManifestBuilder().Build(root, includePatterns, excludePatterns, previousFiles, scanState, dirtyPaths)
 }
 
+func BuildIncrementalManifestWithOptions(
+	root string,
+	includePatterns []string,
+	excludePatterns []string,
+	previousFiles map[string]DeviceIndexFile,
+	scanState string,
+	dirtyPaths []string,
+	options IncrementalManifestOptions,
+) (IncrementalManifestResult, error) {
+	return NewIncrementalManifestBuilder().BuildWithOptions(
+		root, includePatterns, excludePatterns, previousFiles, scanState, dirtyPaths, options,
+	)
+}
+
 func (b *IncrementalManifestBuilder) Build(
 	root string,
 	includePatterns []string,
@@ -62,13 +80,38 @@ func (b *IncrementalManifestBuilder) Build(
 	scanState string,
 	dirtyPaths []string,
 ) (IncrementalManifestResult, error) {
+	return b.BuildWithOptions(
+		root, includePatterns, excludePatterns, previousFiles, scanState, dirtyPaths,
+		IncrementalManifestOptions{},
+	)
+}
+
+func (b *IncrementalManifestBuilder) BuildWithOptions(
+	root string,
+	includePatterns []string,
+	excludePatterns []string,
+	previousFiles map[string]DeviceIndexFile,
+	scanState string,
+	dirtyPaths []string,
+	options IncrementalManifestOptions,
+) (IncrementalManifestResult, error) {
 	root = strings.TrimSpace(root)
 	if root == "" {
 		return IncrementalManifestResult{}, errors.New("incremental manifest root is empty")
 	}
+	recovered, err := RecoverInterruptedSaveChanges(root)
+	if err != nil {
+		return IncrementalManifestResult{}, err
+	}
+	if recovered {
+		options.ForceFullHash = true
+	}
 	b = b.withDefaults()
 	scanState = strings.ToLower(strings.TrimSpace(scanState))
 	if scanState == "" {
+		scanState = ScanStateRebuild
+	}
+	if options.ForceFullHash {
 		scanState = ScanStateRebuild
 	}
 
@@ -91,7 +134,7 @@ func (b *IncrementalManifestBuilder) Build(
 		if err != nil {
 			return IncrementalManifestResult{}, err
 		}
-		return b.buildRebuild(root, includePatterns, excludePatterns, files)
+		return b.buildRebuild(root, includePatterns, excludePatterns, files, options.ForceFullHash)
 	default:
 		return IncrementalManifestResult{}, fmt.Errorf("unknown incremental manifest scan state: %s", scanState)
 	}
@@ -117,7 +160,7 @@ func (b *IncrementalManifestBuilder) buildDirty(
 	}
 
 	for _, relPath := range paths {
-		previous, existed := files[relPath]
+		_, existed := files[relPath]
 		if !shouldTrackFile(relPath, includePatterns, excludePatterns) {
 			if existed {
 				delete(files, relPath)
@@ -148,9 +191,6 @@ func (b *IncrementalManifestBuilder) buildDirty(
 			}
 			continue
 		}
-		if existed && indexedMetadataMatches(previous, info) && strings.TrimSpace(previous.SHA256) != "" {
-			continue
-		}
 		if existed {
 			stats.ReusedFiles--
 		}
@@ -176,6 +216,7 @@ func (b *IncrementalManifestBuilder) buildRebuild(
 	includePatterns []string,
 	excludePatterns []string,
 	previousFiles map[string]DeviceIndexFile,
+	forceFullHash bool,
 ) (IncrementalManifestResult, error) {
 	stats := IncrementalManifestStats{}
 	if err := b.ensureRoot(root); err != nil {
@@ -210,7 +251,7 @@ func (b *IncrementalManifestBuilder) buildRebuild(
 			return nil
 		}
 		previous, existed := previousFiles[relPath]
-		if existed && indexedMetadataMatches(previous, info) && strings.TrimSpace(previous.SHA256) != "" {
+		if !forceFullHash && existed && indexedMetadataMatches(previous, info) && strings.TrimSpace(previous.SHA256) != "" {
 			files[relPath] = previous
 			stats.ReusedFiles++
 			return nil

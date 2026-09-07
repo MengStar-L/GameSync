@@ -1,5 +1,7 @@
 # 同步缺陷修复规范（对应 sync-audit-2026-07-26.md）
 
+> 历史归档：本文对应 2026-07-26 的旧存储实现，仅用于追溯；当前存储规范见 `webdav-feature-spec.md`。
+
 每项给出**精确修法**。实现者必须先读审计报告拿到 file:line 证据锚点，修完逐项自查。
 通用纪律：改动最小侵入；用户可见文案中文；Go 改完 `go build ./... && go test ./internal/core/...` 必须过；JS 改完 `node --check`。
 

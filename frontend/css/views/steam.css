@@ -1,0 +1,716 @@
+/* ============================================================
+   Steam 本机库：扫描工具栏、安装卡片与管理抽屉
+   ============================================================ */
+
+.steam-head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 20px;
+  margin-bottom: 20px;
+}
+
+.steam-head-copy {
+  min-width: 0;
+}
+
+.steam-title-line {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.steam-title-line > svg {
+  width: 22px;
+  height: 22px;
+  color: var(--ink-2);
+}
+
+.steam-title-line h1 {
+  font-family: var(--font-display);
+  font-size: 24px;
+  font-weight: 600;
+}
+
+.steam-summary {
+  margin-top: 5px;
+  font-size: 13px;
+  color: var(--ink-2);
+}
+
+.steam-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: none;
+}
+
+.steam-scanned {
+  font-size: 12px;
+  color: var(--ink-3);
+  white-space: nowrap;
+}
+
+.steam-refresh {
+  display: inline-grid;
+  place-content: center;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+}
+
+.steam-refresh svg {
+  width: 15px;
+  height: 15px;
+}
+
+.steam-toolbar-scroll {
+  margin-bottom: 18px;
+}
+
+.steam-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  min-width: max-content;
+}
+
+.steam-tool-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  font-size: 12.5px;
+  color: var(--ink-2);
+  cursor: pointer;
+}
+
+.steam-sort {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--ink-2);
+}
+
+.steam-sort .custom-select {
+  width: 112px;
+}
+
+.steam-sort .custom-select-trigger {
+  height: 32px;
+  font-size: 12.5px;
+}
+
+.steam-warnings[hidden] {
+  display: none;
+}
+
+.steam-warnings {
+  display: grid;
+  gap: 7px;
+  margin-bottom: 18px;
+}
+
+.steam-warning {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 11px;
+  border: 1px solid color-mix(in srgb, var(--ochre) 35%, var(--line));
+  border-radius: var(--radius-sm);
+  background: var(--ochre-soft);
+  color: var(--ink-2);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.steam-warning svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  margin-top: 2px;
+  color: var(--ochre);
+}
+
+.steam-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(168px, 1fr));
+  gap: 18px;
+}
+
+.steam-card {
+  position: relative;
+  min-width: 0;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--card);
+  box-shadow: var(--shadow-press-active);
+  cursor: pointer;
+  transition:
+    transform var(--t-med) var(--ease),
+    opacity var(--t-med) var(--ease),
+    border-color var(--t-fast) var(--ease),
+    box-shadow var(--t-med) var(--ease);
+}
+
+.steam-card:hover {
+  transform: none;
+  border-color: var(--line-strong);
+  box-shadow: var(--shadow-press);
+}
+
+.steam-card:focus-visible {
+  outline: 2px solid var(--vermilion);
+  outline-offset: 2px;
+}
+
+.steam-card.is-managed {
+  opacity: 1;
+}
+
+.steam-card.is-unmanaged {
+  opacity: 0.62;
+}
+
+.steam-card.is-unmanaged:not(.is-busy):hover,
+.steam-card.is-unmanaged:not(.is-busy):focus-visible {
+  opacity: 0.9;
+}
+
+.steam-card.is-busy {
+  pointer-events: none;
+  opacity: 0.62;
+}
+
+.steam-card-cover {
+  position: relative;
+  aspect-ratio: 3 / 4;
+  overflow: hidden;
+  background: var(--paper-2);
+}
+
+.steam-card-cover > .cover {
+  position: absolute;
+  inset: 0;
+}
+
+.steam-card-cover .cover img {
+  transition: transform var(--t-med) var(--ease);
+}
+
+.steam-card:hover .steam-card-cover .cover img {
+  transform: scale(1.03);
+}
+
+.steam-platform-mark {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  z-index: 2;
+  display: grid;
+  place-content: center;
+  width: 26px;
+  height: 26px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--card) 92%, transparent);
+  color: var(--ink-2);
+  box-shadow: var(--shadow-press-active);
+}
+
+.steam-platform-mark svg {
+  width: 14px;
+  height: 14px;
+}
+
+.steam-management-mark {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  max-width: calc(100% - 50px);
+  padding: 0 9px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-full);
+  background: color-mix(in srgb, var(--card) 94%, transparent);
+  box-shadow: var(--shadow-press-active);
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.steam-management-mark svg {
+  width: 12px;
+  height: 12px;
+  flex: none;
+}
+
+.steam-management-mark.managed {
+  border-color: color-mix(in srgb, var(--sage) 42%, var(--line));
+  color: var(--sage);
+}
+
+.steam-management-mark.unmanaged {
+  color: var(--ink-2);
+}
+
+.lib-mode-overlay-hover .steam-platform-mark,
+.lib-mode-overlay-hover .steam-management-mark,
+.lib-mode-overlay-persistent .steam-platform-mark,
+.lib-mode-overlay-persistent .steam-management-mark {
+  visibility: hidden;
+  opacity: 0;
+  transform: translateY(6px);
+  transition:
+    visibility 0s linear var(--t-med),
+    opacity var(--t-med) var(--ease),
+    transform var(--t-med) var(--ease);
+}
+
+.lib-mode-overlay-hover .steam-card:hover .steam-platform-mark,
+.lib-mode-overlay-hover .steam-card:hover .steam-management-mark,
+.lib-mode-overlay-hover .steam-card:focus-visible .steam-platform-mark,
+.lib-mode-overlay-hover .steam-card:focus-visible .steam-management-mark,
+.lib-mode-overlay-persistent .steam-card:hover .steam-platform-mark,
+.lib-mode-overlay-persistent .steam-card:hover .steam-management-mark,
+.lib-mode-overlay-persistent .steam-card:focus-visible .steam-platform-mark,
+.lib-mode-overlay-persistent .steam-card:focus-visible .steam-management-mark {
+  visibility: visible;
+  opacity: 1;
+  transform: translateY(0);
+  transition-delay: 0s;
+}
+
+.steam-card-body {
+  min-width: 0;
+  min-height: 76px;
+  padding: 10px 11px 12px;
+  border-top: 1px solid var(--line-faint);
+}
+
+.steam-card-name {
+  overflow: hidden;
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.steam-card-meta {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 5px;
+  color: var(--ink-3);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.steam-history-note {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  margin-top: 7px;
+  color: var(--ochre);
+  font-size: 10.5px;
+}
+
+.steam-history-note svg {
+  width: 11px;
+  height: 11px;
+  flex: none;
+}
+
+.steam-card-skeleton {
+  pointer-events: none;
+  box-shadow: none;
+}
+
+.steam-card-skeleton .steam-card-cover {
+  border-radius: 0;
+}
+
+.steam-card-skeleton .steam-card-body {
+  display: grid;
+  gap: 8px;
+}
+
+.steam-skel-title {
+  width: 78%;
+  height: 14px;
+}
+
+.steam-skel-meta {
+  width: 52%;
+  height: 10px;
+}
+
+.steam-empty {
+  min-height: 360px;
+}
+
+/* ---------- 管理抽屉 ---------- */
+
+.steam-managed-hero {
+  display: grid;
+  grid-template-columns: 88px minmax(0, 1fr);
+  align-items: center;
+  gap: 15px;
+  margin-bottom: 20px;
+}
+
+.steam-managed-cover {
+  position: relative;
+  aspect-ratio: 3 / 4;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--paper-2);
+}
+
+.steam-managed-cover > .cover {
+  position: absolute;
+  inset: 0;
+}
+
+.steam-managed-copy {
+  min-width: 0;
+}
+
+.steam-managed-copy .badge {
+  gap: 5px;
+}
+
+.steam-managed-copy .badge svg {
+  width: 11px;
+  height: 11px;
+}
+
+.steam-managed-copy p {
+  margin-top: 8px;
+  color: var(--ink-2);
+  font-size: 12.5px;
+}
+
+.steam-details {
+  margin-bottom: 20px;
+  border-top: 1px solid var(--line);
+}
+
+.steam-details .kv-v {
+  min-width: 0;
+  max-width: 68%;
+  overflow: hidden;
+  text-align: right;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.steam-mono,
+.steam-path-value {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+}
+
+.steam-managed-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.steam-managed-actions .btn {
+  justify-content: center;
+}
+
+.steam-managed-foot {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 22px;
+  padding-top: 15px;
+  border-top: 1px solid var(--line);
+}
+
+.steam-unmanage {
+  color: var(--ink-2);
+}
+
+/* ---------- 加入 / 恢复表单 ---------- */
+
+.steam-form-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  margin-bottom: 16px;
+  padding: 10px 11px;
+  border: 1px solid color-mix(in srgb, var(--ochre) 35%, var(--line));
+  border-radius: var(--radius-sm);
+  background: var(--ochre-soft);
+  color: var(--ink-2);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.steam-form-banner.info {
+  border-color: var(--line);
+  background: var(--paper-2);
+}
+
+.steam-form-banner svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  margin-top: 2px;
+  color: var(--ochre);
+}
+
+.steam-form-banner.info svg {
+  color: var(--ink-2);
+}
+
+.steam-install-summary {
+  display: grid;
+  grid-template-columns: 34px minmax(0, 1fr);
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 20px;
+}
+
+.steam-install-icon {
+  display: grid;
+  place-content: center;
+  width: 34px;
+  height: 34px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--paper-2);
+  color: var(--ink-2);
+}
+
+.steam-install-icon svg {
+  width: 15px;
+  height: 15px;
+}
+
+.steam-install-details {
+  min-width: 0;
+}
+
+.steam-install-details > strong,
+.steam-install-meta {
+  display: block;
+  min-width: 0;
+}
+
+.steam-install-details > strong {
+  font-size: 13.5px;
+}
+
+.steam-install-meta {
+  margin-top: 3px;
+  overflow: hidden;
+  color: var(--ink-3);
+  font-size: 11.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.steam-app-id-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) 28px;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  margin-top: 7px;
+}
+
+.steam-app-id-label {
+  color: var(--ink-3);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.steam-app-id-value {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--ink-2);
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.steam-app-id-copy {
+  display: grid;
+  place-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+}
+
+.steam-app-id-copy svg {
+  width: 13px;
+  height: 13px;
+}
+
+.steam-path-control {
+  display: grid;
+  gap: 7px;
+}
+
+.steam-executable-picker .custom-select {
+  flex: 1;
+  min-width: 0;
+}
+
+.steam-executable-picker > .btn {
+  flex: none;
+}
+
+.steam-account-control .custom-select,
+.steam-manage-form > .field > .custom-select {
+  width: 100%;
+}
+
+.steam-path-value {
+  display: block;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--ink-3);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.steam-path-value.has-value {
+  color: var(--ink-2);
+}
+
+.steam-path-picker {
+  align-items: stretch;
+}
+
+.steam-path-picker .steam-path-value {
+  display: flex;
+  align-items: center;
+  min-height: 36px;
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--paper-2);
+}
+
+.steam-field-error {
+  color: var(--crimson);
+  font-size: 11.5px;
+}
+
+.steam-field-error[hidden],
+.steam-action-error[hidden] {
+  display: none;
+}
+
+.steam-sync-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 18px;
+  margin: 4px 0 16px;
+  padding: 11px 0;
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+}
+
+.steam-sync-row .field-label,
+.steam-sync-row .field-help {
+  display: block;
+}
+
+.steam-sync-row .field-help {
+  margin-top: 3px;
+}
+
+.steam-action-error {
+  margin-bottom: 14px;
+  padding: 9px 11px;
+  border: 1px solid color-mix(in srgb, var(--crimson) 35%, var(--line));
+  border-radius: var(--radius-sm);
+  background: var(--crimson-soft);
+  color: var(--crimson);
+  font-size: 12px;
+}
+
+.steam-form-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 20px;
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
+}
+
+@media (max-width: 760px) {
+  .steam-page {
+    padding-inline: 14px;
+  }
+
+  .steam-head {
+    align-items: flex-start;
+  }
+
+  .steam-scanned {
+    display: none;
+  }
+
+  .steam-toolbar-scroll {
+    overflow-x: auto;
+    margin-inline: -14px;
+    padding: 0 14px 7px;
+    scrollbar-width: thin;
+  }
+
+  .steam-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 11px;
+  }
+
+  .steam-card-body {
+    min-height: 72px;
+    padding-inline: 9px;
+  }
+
+  .steam-management-mark {
+    padding-inline: 7px;
+  }
+
+  .steam-managed-actions {
+    grid-template-columns: 1fr;
+  }
+
+  .steam-install-meta {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+}
+
+@media (max-width: 390px) {
+  .steam-management-mark span {
+    display: none;
+  }
+
+  .steam-management-mark {
+    width: 26px;
+    justify-content: center;
+    padding: 0;
+  }
+
+  .steam-title-line h1 {
+    font-size: 21px;
+  }
+}

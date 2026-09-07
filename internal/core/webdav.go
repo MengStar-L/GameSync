@@ -66,11 +66,11 @@ type webdavCatalogDocument struct {
 	Device      DeviceInfo                         `json:"device"`
 }
 
-func NewWebdavClient(account CloudflareAccount) (*WebdavClient, error) {
+func NewWebdavClient(account StorageAccount) (*WebdavClient, error) {
 	urlText := strings.TrimSpace(account.WebdavURL)
 	username := strings.TrimSpace(account.WebdavUsername)
-	password := strings.TrimSpace(account.WebdavPassword)
-	if urlText == "" || username == "" || password == "" {
+	password := account.WebdavPassword
+	if urlText == "" || username == "" || strings.TrimSpace(password) == "" {
 		return nil, errors.New(msgWebdavConfigIncomplete)
 	}
 	parsed, err := url.Parse(urlText)
@@ -226,12 +226,38 @@ func (c *WebdavClient) getResource(ctx context.Context, resource string, operati
 	if err != nil {
 		return nil, "", false, fmt.Errorf("读取 WebDAV 响应失败: %w", err)
 	}
-	return body, strings.TrimSpace(response.Header.Get("ETag")), true, nil
+	return body, singleWebdavETagHeader(response.Header), true, nil
+}
+
+func singleWebdavETagHeader(header http.Header) string {
+	values := header.Values("ETag")
+	if len(values) != 1 {
+		return ""
+	}
+	return strings.TrimSpace(values[0])
+}
+
+func isStrongWebdavETag(etag string) bool {
+	etag = strings.TrimSpace(etag)
+	if len(etag) < 2 || etag[0] != '"' || etag[len(etag)-1] != '"' {
+		return false
+	}
+	for index := 1; index < len(etag)-1; index++ {
+		value := etag[index]
+		if value == 0x21 || (value >= 0x23 && value <= 0x7e) || value >= 0x80 {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 // casPut 条件写：新建用 If-None-Match: *，覆盖用 If-Match: <etag>；412 返回 conflict=true。
-// 服务器未返回 ETag（etag 为空）时回退"写后读校验"，由 verify 比对读回内容是否为本次写入。
+// 需要并发保护的写入必须有强 ETag。写后读只能校验内容，不能替代 CAS。
 func (c *WebdavClient) casPut(ctx context.Context, resource string, payload []byte, etag string, exists bool, operation string, verify func([]byte) bool) (bool, error) {
+	if exists && verify != nil && !isStrongWebdavETag(etag) {
+		return false, errors.New(msgWebdavCASUnsupported)
+	}
 	headers := map[string]string{"Content-Type": "application/json"}
 	if !exists {
 		headers["If-None-Match"] = "*"
@@ -249,13 +275,16 @@ func (c *WebdavClient) casPut(ctx context.Context, resource string, payload []by
 	if response.StatusCode >= 300 {
 		return false, webdavStatusError(operation, response.StatusCode)
 	}
-	if etag == "" && verify != nil {
-		readBack, _, readExists, err := c.getResource(ctx, resource, operation)
+	if verify != nil {
+		readBack, readETag, readExists, err := c.getResource(ctx, resource, operation)
 		if err != nil {
 			return false, err
 		}
 		if !readExists || !verify(readBack) {
 			return true, nil
+		}
+		if !isStrongWebdavETag(readETag) {
+			return false, errors.New(msgWebdavCASUnsupported)
 		}
 	}
 	return false, nil
@@ -292,16 +321,21 @@ func (c *WebdavClient) loadCatalogDocument(ctx context.Context) (webdavCatalogDo
 	return document, etag, true, nil
 }
 
-// sanitizeRemoteCatalog 与 D1 路径共用同一套脱敏规则：
-// 明文密钥、本地路径不进入远端目录文件
+// sanitizeRemoteCatalog 统一清除远端目录不应包含的密码和本地路径。
 func sanitizeRemoteCatalog(catalog RemoteCatalog) RemoteCatalog {
 	sanitized := catalog
 	sanitized.Games = make([]Game, 0, len(catalog.Games))
 	for _, game := range catalog.Games {
 		sanitized.Games = append(sanitized.Games, remoteCatalogGame(game, catalogTimestamp(game.CatalogUpdatedAt)))
 	}
-	sanitized.Accounts = make([]CloudflareAccount, 0, len(catalog.Accounts))
+	sanitized.Accounts = make([]StorageAccount, 0, len(catalog.Accounts))
 	for _, account := range catalog.Accounts {
+		// A tombstoned account can be retained in local state solely so pending
+		// cleanup work can still use its credentials. Never publish that retired
+		// row or preserve its encrypted credential blob in the remote catalog.
+		if tombstoneDeletes(account.CatalogUpdatedAt, catalog.Tombstones.Accounts[account.ID]) {
+			continue
+		}
 		sanitized.Accounts = append(sanitized.Accounts, remoteCatalogAccount(account, catalogTimestamp(account.CatalogUpdatedAt)))
 	}
 	sanitized.Preferences = remoteCatalogPreferences(catalog.Preferences)
@@ -314,23 +348,22 @@ func sanitizeRemoteCatalog(catalog RemoteCatalog) RemoteCatalog {
 	return sanitized
 }
 
-// mergeWebdavCredentials 与 D1 行为对齐：本次未提供某账号密文时保留旧值，
-// 避免整文档替换把已备份的加密凭据清空
-func mergeWebdavCredentials(existing map[string]EncryptedCredentialBlob, updates map[string]EncryptedCredentialBlob, accounts []CloudflareAccount) map[string]EncryptedCredentialBlob {
-	active := make(map[string]bool, len(accounts))
+// mergeWebdavCredentials 保留本次未更新的活动账号密文，避免整文档替换将其清空。
+func mergeWebdavCredentials(existing map[string]EncryptedCredentialBlob, updates map[string]EncryptedCredentialBlob, accounts []StorageAccount) map[string]EncryptedCredentialBlob {
+	active := make(map[string]StorageAccount, len(accounts))
 	for _, account := range accounts {
 		if id := strings.TrimSpace(account.ID); id != "" {
-			active[id] = true
+			active[id] = account
 		}
 	}
 	merged := make(map[string]EncryptedCredentialBlob, len(active))
 	for id, blob := range existing {
-		if active[id] {
+		if account, ok := active[id]; ok && account.CredentialRevision == blob.AccountRevision {
 			merged[id] = blob
 		}
 	}
 	for id, blob := range updates {
-		if active[id] {
+		if account, ok := active[id]; ok && account.CredentialRevision == blob.AccountRevision {
 			merged[id] = blob
 		}
 	}
@@ -342,36 +375,103 @@ func (c *WebdavClient) SaveRemoteCatalog(ctx context.Context, catalog RemoteCata
 		return 0, err
 	}
 	sanitized := sanitizeRemoteCatalog(catalog)
-	for attempt := 0; attempt <= webdavCasRetries; attempt++ {
-		current, etag, exists, err := c.loadCatalogDocument(ctx)
-		if err != nil {
+	current, etag, exists, err := c.loadCatalogDocument(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if webdavCatalogHasPreparedHandoff(current) {
+		return 0, ErrStorageHandoffChanged
+	}
+	next := webdavCatalogDocument{
+		Revision:    current.Revision + 1,
+		Catalog:     sanitized,
+		Credentials: mergeWebdavCredentials(current.Credentials, encryptedCredentials, sanitized.Accounts),
+		Device:      device,
+	}
+	next.Catalog.Handoff = current.Catalog.Handoff
+	next.Catalog.StorageGeneration = current.Catalog.StorageGeneration
+	next.Catalog.Revision = next.Revision
+	payload, err := json.Marshal(next)
+	if err != nil {
+		return 0, fmt.Errorf("编码云端目录失败: %w", err)
+	}
+	conflict, err := c.casPut(ctx, c.catalogResource(), payload, etag, exists, "写入云端目录", func(readBack []byte) bool {
+		var document webdavCatalogDocument
+		return json.Unmarshal(readBack, &document) == nil && document.Revision == next.Revision
+	})
+	if err != nil {
+		return 0, err
+	}
+	if conflict {
+		// 交由上层重新 pull-merge-push；拿新 ETag 重放旧快照会覆盖并发设备刚写入的墓碑。
+		return 0, errors.New(msgWebdavCatalogConflict)
+	}
+	return next.Revision, nil
+}
+
+func (c *WebdavClient) SaveRemoteCatalogIfRevision(ctx context.Context, catalog RemoteCatalog, encryptedCredentials map[string]EncryptedCredentialBlob, device DeviceInfo, expectedRevision int64) (int64, error) {
+	return c.saveRemoteCatalogIfRevision(ctx, catalog, encryptedCredentials, device, expectedRevision, true)
+}
+
+func (c *WebdavClient) SavePreparedRemoteCatalogIfRevision(ctx context.Context, catalog RemoteCatalog, encryptedCredentials map[string]EncryptedCredentialBlob, device DeviceInfo, expectedRevision int64) (int64, error) {
+	return c.saveRemoteCatalogIfRevision(ctx, catalog, encryptedCredentials, device, expectedRevision, false)
+}
+
+func (c *WebdavClient) saveRemoteCatalogIfRevision(ctx context.Context, catalog RemoteCatalog, encryptedCredentials map[string]EncryptedCredentialBlob, device DeviceInfo, expectedRevision int64, preserveHandoff bool) (int64, error) {
+	if err := c.EnsureSchema(ctx); err != nil {
+		return 0, err
+	}
+	sanitized := sanitizeRemoteCatalog(catalog)
+	current, etag, exists, err := c.loadCatalogDocument(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if current.Revision != expectedRevision {
+		return 0, ErrRemoteCatalogChanged
+	}
+	if preserveHandoff && webdavCatalogHasPreparedHandoff(current) {
+		return 0, ErrStorageHandoffChanged
+	}
+	if !preserveHandoff {
+		if sanitized.Handoff == nil || sanitized.Handoff.State != StorageHandoffPrepared ||
+			sanitized.StorageGeneration != sanitized.Handoff.Generation {
+			return 0, errors.New("prepared storage catalog has an invalid handoff")
+		}
+		if err := validateStorageHandoffUpdate(
+			current.Catalog.Handoff,
+			current.Catalog.StorageGeneration,
+			*sanitized.Handoff,
+			current.Catalog.StorageGeneration,
+		); err != nil {
 			return 0, err
-		}
-		next := webdavCatalogDocument{
-			Revision:    current.Revision + 1,
-			Catalog:     sanitized,
-			Credentials: mergeWebdavCredentials(current.Credentials, encryptedCredentials, sanitized.Accounts),
-			Device:      device,
-		}
-		next.Catalog.Handoff = current.Catalog.Handoff
-		next.Catalog.StorageGeneration = current.Catalog.StorageGeneration
-		next.Catalog.Revision = next.Revision
-		payload, err := json.Marshal(next)
-		if err != nil {
-			return 0, fmt.Errorf("编码云端目录失败: %w", err)
-		}
-		conflict, err := c.casPut(ctx, c.catalogResource(), payload, etag, exists, "写入云端目录", func(readBack []byte) bool {
-			var document webdavCatalogDocument
-			return json.Unmarshal(readBack, &document) == nil && document.Revision == next.Revision
-		})
-		if err != nil {
-			return 0, err
-		}
-		if !conflict {
-			return next.Revision, nil
 		}
 	}
-	return 0, errors.New(msgWebdavCatalogConflict)
+	next := webdavCatalogDocument{
+		Revision:    current.Revision + 1,
+		Catalog:     sanitized,
+		Credentials: mergeWebdavCredentials(current.Credentials, encryptedCredentials, sanitized.Accounts),
+		Device:      device,
+	}
+	if preserveHandoff {
+		next.Catalog.Handoff = current.Catalog.Handoff
+		next.Catalog.StorageGeneration = current.Catalog.StorageGeneration
+	}
+	next.Catalog.Revision = next.Revision
+	payload, err := json.Marshal(next)
+	if err != nil {
+		return 0, fmt.Errorf("编码云端目录失败: %w", err)
+	}
+	conflict, err := c.casPut(ctx, c.catalogResource(), payload, etag, exists, "按修订号写入云端目录", func(readBack []byte) bool {
+		var document webdavCatalogDocument
+		return json.Unmarshal(readBack, &document) == nil && document.Revision == next.Revision
+	})
+	if err != nil {
+		return 0, err
+	}
+	if conflict {
+		return 0, ErrRemoteCatalogChanged
+	}
+	return next.Revision, nil
 }
 
 func (c *WebdavClient) LoadRemoteCatalog(ctx context.Context) (RemoteCatalog, map[string]EncryptedCredentialBlob, error) {
@@ -379,10 +479,10 @@ func (c *WebdavClient) LoadRemoteCatalog(ctx context.Context) (RemoteCatalog, ma
 	if err != nil {
 		return RemoteCatalog{}, nil, err
 	}
-	// 文件不存在时 document 为零值，等价于 D1 空表：空目录 + revision 0
+	// 文件不存在时 document 为零值：空目录 + revision 0。
 	catalog := document.Catalog
 	if catalog.Accounts == nil {
-		catalog.Accounts = []CloudflareAccount{}
+		catalog.Accounts = []StorageAccount{}
 	}
 	if catalog.Games == nil {
 		catalog.Games = []Game{}
@@ -413,10 +513,21 @@ func (c *WebdavClient) LoadStorageHandoff(ctx context.Context) (StorageHandoff, 
 }
 
 func (c *WebdavClient) SaveStorageHandoffIfGeneration(ctx context.Context, handoff StorageHandoff, expectedGeneration int64) error {
+	return c.saveStorageHandoff(ctx, handoff, expectedGeneration, nil)
+}
+
+func (c *WebdavClient) SaveStorageHandoffIfGenerationAndRevision(ctx context.Context, handoff StorageHandoff, expectedGeneration, expectedRevision int64) error {
+	if expectedRevision < 0 {
+		return ErrRemoteCatalogChanged
+	}
+	return c.saveStorageHandoff(ctx, handoff, expectedGeneration, &expectedRevision)
+}
+
+func (c *WebdavClient) saveStorageHandoff(ctx context.Context, handoff StorageHandoff, expectedGeneration int64, expectedRevision *int64) error {
 	if err := c.EnsureSchema(ctx); err != nil {
 		return err
 	}
-	if err := validateStorageHandoffUpdate(handoff, expectedGeneration); err != nil {
+	if err := validateStorageHandoff(handoff); err != nil {
 		return err
 	}
 	for attempt := 0; attempt <= webdavCasRetries; attempt++ {
@@ -424,15 +535,16 @@ func (c *WebdavClient) SaveStorageHandoffIfGeneration(ctx context.Context, hando
 		if err != nil {
 			return err
 		}
-		currentHandoff := StorageHandoff{}
-		if current.Catalog.Handoff != nil {
-			currentHandoff = *current.Catalog.Handoff
+		if expectedRevision != nil && current.Revision != *expectedRevision {
+			return ErrRemoteCatalogChanged
 		}
-		if currentHandoff.Generation != expectedGeneration {
-			return ErrStorageHandoffChanged
-		}
-		if handoff.Generation == expectedGeneration && currentHandoff.TransactionID != handoff.TransactionID {
-			return ErrStorageHandoffChanged
+		if err := validateStorageHandoffUpdate(
+			current.Catalog.Handoff,
+			current.Catalog.StorageGeneration,
+			handoff,
+			expectedGeneration,
+		); err != nil {
+			return err
 		}
 		next := current
 		next.Revision = current.Revision + 1
@@ -447,8 +559,8 @@ func (c *WebdavClient) SaveStorageHandoffIfGeneration(ctx context.Context, hando
 		conflict, err := c.casPut(ctx, c.catalogResource(), payload, etag, exists, "write storage handoff", func(readBack []byte) bool {
 			var document webdavCatalogDocument
 			return json.Unmarshal(readBack, &document) == nil && document.Revision == next.Revision &&
-				document.Catalog.Handoff != nil && document.Catalog.Handoff.TransactionID == handoff.TransactionID &&
-				document.Catalog.Handoff.State == handoff.State
+				document.Catalog.Handoff != nil && storageHandoffIdentityMatches(*document.Catalog.Handoff, handoff) &&
+				document.Catalog.Handoff.State == handoff.State && document.Catalog.StorageGeneration == handoff.Generation
 		})
 		if err != nil {
 			return err
@@ -458,6 +570,102 @@ func (c *WebdavClient) SaveStorageHandoffIfGeneration(ctx context.Context, hando
 		}
 	}
 	return ErrStorageHandoffChanged
+}
+
+func (c *WebdavClient) ClearPreparedStorageHandoff(ctx context.Context, prepared StorageHandoff, previous StorageHandoff) error {
+	if err := c.EnsureSchema(ctx); err != nil {
+		return err
+	}
+	if err := validateStorageHandoff(prepared); err != nil {
+		return err
+	}
+	if prepared.State != StorageHandoffPrepared {
+		return ErrStorageHandoffChanged
+	}
+	if strings.TrimSpace(previous.TransactionID) == "" {
+		if strings.TrimSpace(previous.SourceAccountID) != "" || strings.TrimSpace(previous.TargetAccountID) != "" ||
+			strings.TrimSpace(previous.InitiatingDeviceID) != "" || strings.TrimSpace(previous.State) != "" ||
+			previous.Generation < 0 || !previous.CommittedAt.IsZero() {
+			return ErrStorageHandoffChanged
+		}
+	} else if validateStorageHandoff(previous) != nil || previous.State != StorageHandoffCommitted {
+		return ErrStorageHandoffChanged
+	}
+	if previous.Generation >= prepared.Generation {
+		return ErrStorageHandoffChanged
+	}
+	current, etag, exists, err := c.loadCatalogDocument(ctx)
+	if err != nil {
+		return err
+	}
+	if webdavCatalogHandoffMatches(current, previous) {
+		return nil
+	}
+	if current.Catalog.Handoff == nil ||
+		current.Catalog.Handoff.State != StorageHandoffPrepared ||
+		!storageHandoffIdentityMatches(*current.Catalog.Handoff, prepared) ||
+		current.Catalog.StorageGeneration != prepared.Generation {
+		return ErrStorageHandoffChanged
+	}
+	next := current
+	next.Revision = current.Revision + 1
+	next.Catalog.Revision = next.Revision
+	next.Catalog.StorageGeneration = previous.Generation
+	if strings.TrimSpace(previous.TransactionID) == "" {
+		next.Catalog.Handoff = nil
+	} else {
+		previousCopy := previous
+		next.Catalog.Handoff = &previousCopy
+	}
+	payload, err := json.Marshal(next)
+	if err != nil {
+		return fmt.Errorf("encode storage handoff cleanup: %w", err)
+	}
+	conflict, err := c.casPut(ctx, c.catalogResource(), payload, etag, exists, "clear prepared storage handoff", func(readBack []byte) bool {
+		var document webdavCatalogDocument
+		if json.Unmarshal(readBack, &document) != nil || document.Revision != next.Revision {
+			return false
+		}
+		return webdavCatalogHandoffMatches(document, previous)
+	})
+	if err != nil {
+		return err
+	}
+	if conflict {
+		return ErrStorageHandoffChanged
+	}
+	return nil
+}
+
+func webdavCatalogHandoffMatches(document webdavCatalogDocument, expected StorageHandoff) bool {
+	if document.Catalog.StorageGeneration != expected.Generation {
+		return false
+	}
+	if strings.TrimSpace(expected.TransactionID) == "" {
+		return document.Catalog.Handoff == nil
+	}
+	return document.Catalog.Handoff != nil && storageHandoffSemanticallyMatches(*document.Catalog.Handoff, expected)
+}
+
+func storageHandoffSemanticallyMatches(left, right StorageHandoff) bool {
+	return storageHandoffIdentityMatches(left, right) &&
+		strings.TrimSpace(left.InitiatingDeviceID) == strings.TrimSpace(right.InitiatingDeviceID) &&
+		left.State == right.State && left.CommittedAt.Equal(right.CommittedAt)
+}
+
+func webdavCatalogHasPreparedHandoff(document webdavCatalogDocument) bool {
+	return document.Catalog.Handoff != nil && document.Catalog.Handoff.State == StorageHandoffPrepared
+}
+
+func (c *WebdavClient) rejectPreparedStorageHandoff(ctx context.Context) error {
+	document, _, _, err := c.loadCatalogDocument(ctx)
+	if err != nil {
+		return err
+	}
+	if webdavCatalogHasPreparedHandoff(document) {
+		return ErrStorageHandoffChanged
+	}
+	return nil
 }
 
 func (c *WebdavClient) LoadCatalogRevision(ctx context.Context) (int64, error) {
@@ -476,6 +684,9 @@ func (c *WebdavClient) IncrementCatalogRevision(ctx context.Context) (int64, err
 		current, etag, exists, err := c.loadCatalogDocument(ctx)
 		if err != nil {
 			return 0, err
+		}
+		if webdavCatalogHasPreparedHandoff(current) {
+			return 0, ErrStorageHandoffChanged
 		}
 		next := current
 		next.Revision = current.Revision + 1
@@ -503,7 +714,11 @@ func (c *WebdavClient) manifestResource(gameID string) string {
 }
 
 func (c *WebdavClient) LoadRemoteManifest(ctx context.Context, gameID string) (RemoteManifestRecord, error) {
-	body, _, exists, err := c.getResource(ctx, c.manifestResource(gameID), "读取云端存档索引")
+	gameID = strings.TrimSpace(gameID)
+	if err := ValidateGameID(gameID); err != nil {
+		return RemoteManifestRecord{}, err
+	}
+	body, etag, exists, err := c.getResource(ctx, c.manifestResource(gameID), "读取云端存档索引")
 	if err != nil {
 		return RemoteManifestRecord{}, err
 	}
@@ -515,6 +730,9 @@ func (c *WebdavClient) LoadRemoteManifest(ctx context.Context, gameID string) (R
 		return RemoteManifestRecord{}, fmt.Errorf("解析云端存档索引失败: %w", err)
 	}
 	record.Manifest.Version = record.Version
+	if etag != "" {
+		record.Token = "etag:" + etag
+	}
 	return record, nil
 }
 
@@ -532,12 +750,15 @@ func (c *WebdavClient) ListRemoteManifestHeads(ctx context.Context) ([]RemoteMan
 	heads := make([]RemoteManifestHead, 0, len(result.Responses))
 	for _, entry := range result.Responses {
 		for _, propstat := range entry.Propstats {
-			if !propstatOK(propstat.Status) || propstat.Prop.ResourceType.Collection != nil {
+			if !propstatOK(propstat.Status) || propstat.Prop.ResourceType == nil || propstat.Prop.ResourceType.Collection != nil {
 				continue
 			}
 			gameID := webdavManifestGameID(entry.Href)
 			if gameID == "" {
 				continue
+			}
+			if err := ValidateGameID(gameID); err != nil {
+				return nil, fmt.Errorf("云端存档索引包含非法游戏 ID: %w", err)
 			}
 			head := RemoteManifestHead{GameID: gameID}
 			etag := strings.TrimSpace(propstat.Prop.GetETag)
@@ -593,14 +814,21 @@ func webdavManifestGameID(href string) string {
 }
 
 func (c *WebdavClient) SaveRemoteManifest(ctx context.Context, record RemoteManifestRecord) error {
+	record.GameID = strings.TrimSpace(record.GameID)
+	if err := ValidateGameID(record.GameID); err != nil {
+		return err
+	}
 	if err := c.EnsureSchema(ctx); err != nil {
+		return err
+	}
+	if err := c.rejectPreparedStorageHandoff(ctx); err != nil {
 		return err
 	}
 	payload, err := json.Marshal(record)
 	if err != nil {
 		return fmt.Errorf("编码云端存档索引失败: %w", err)
 	}
-	// 无条件覆盖，语义与 D1 upsert 一致
+	// 无条件覆盖已有远端 manifest。
 	if _, err := c.casPut(ctx, c.manifestResource(record.GameID), payload, "", true, "写入云端存档索引", nil); err != nil {
 		return err
 	}
@@ -608,7 +836,14 @@ func (c *WebdavClient) SaveRemoteManifest(ctx context.Context, record RemoteMani
 }
 
 func (c *WebdavClient) SaveRemoteManifestIfVersion(ctx context.Context, record RemoteManifestRecord, expectedVersion int) error {
+	record.GameID = strings.TrimSpace(record.GameID)
+	if err := ValidateGameID(record.GameID); err != nil {
+		return err
+	}
 	if err := c.EnsureSchema(ctx); err != nil {
+		return err
+	}
+	if err := c.rejectPreparedStorageHandoff(ctx); err != nil {
 		return err
 	}
 	resource := c.manifestResource(record.GameID)
@@ -648,6 +883,13 @@ func (c *WebdavClient) SaveRemoteManifestIfVersion(ctx context.Context, record R
 }
 
 func (c *WebdavClient) ClearGameRecords(ctx context.Context, gameID string) error {
+	gameID = strings.TrimSpace(gameID)
+	if err := ValidateGameID(gameID); err != nil {
+		return err
+	}
+	if err := c.rejectPreparedStorageHandoff(ctx); err != nil {
+		return err
+	}
 	return c.deleteResource(ctx, c.manifestResource(gameID), "删除云端存档索引")
 }
 
@@ -657,14 +899,18 @@ func (c *WebdavClient) ValidateAccess(ctx context.Context) error {
 
 // ---- ObjectStore ----
 
-func splitObjectKey(key string) []string {
-	segments := []string{}
-	for _, part := range strings.Split(strings.Trim(strings.TrimSpace(key), "/"), "/") {
-		if part != "" {
-			segments = append(segments, part)
+func splitObjectKey(key string) ([]string, error) {
+	normalized := strings.Trim(strings.TrimSpace(key), "/")
+	if normalized == "" {
+		return nil, errors.New("对象键为空")
+	}
+	segments := strings.Split(normalized, "/")
+	for _, segment := range segments {
+		if segment == "" || segment == "." || segment == ".." || strings.Contains(segment, "\\") {
+			return nil, errors.New("对象键包含非法路径段")
 		}
 	}
-	return segments
+	return segments, nil
 }
 
 // ensureObjectParents 为对象 key 逐级建目录（root 与 objects 已由 EnsureSchema 保证）
@@ -697,10 +943,14 @@ func (c *WebdavClient) PutObjectFromFile(ctx context.Context, key string, path s
 	if err := c.EnsureSchema(ctx); err != nil {
 		return err
 	}
-	segments := append([]string{"objects"}, splitObjectKey(key)...)
-	if len(segments) == 1 {
-		return errors.New("对象键为空")
+	if err := c.rejectPreparedStorageHandoff(ctx); err != nil {
+		return err
 	}
+	keySegments, err := splitObjectKey(key)
+	if err != nil {
+		return err
+	}
+	segments := append([]string{"objects"}, keySegments...)
 	resource := c.resourceURL(segments...)
 
 	if err := c.ensureObjectParents(ctx, segments); err != nil {
@@ -730,7 +980,11 @@ func (c *WebdavClient) PutObjectFromFile(ctx context.Context, key string, path s
 }
 
 func (c *WebdavClient) DownloadObjectToFile(ctx context.Context, key string, path string) error {
-	resource := c.resourceURL(append([]string{"objects"}, splitObjectKey(key)...)...)
+	keySegments, err := splitObjectKey(key)
+	if err != nil {
+		return err
+	}
+	resource := c.resourceURL(append([]string{"objects"}, keySegments...)...)
 	response, err := c.do(ctx, http.MethodGet, resource, nil, nil, 0)
 	if err != nil {
 		return err
@@ -755,7 +1009,11 @@ func (c *WebdavClient) DownloadObjectToFile(ctx context.Context, key string, pat
 }
 
 func (c *WebdavClient) GetObjectBytes(ctx context.Context, key string) ([]byte, error) {
-	resource := c.resourceURL(append([]string{"objects"}, splitObjectKey(key)...)...)
+	keySegments, err := splitObjectKey(key)
+	if err != nil {
+		return nil, err
+	}
+	resource := c.resourceURL(append([]string{"objects"}, keySegments...)...)
 	body, _, exists, err := c.getResource(ctx, resource, "读取云端对象")
 	if err != nil {
 		return nil, err
@@ -767,75 +1025,193 @@ func (c *WebdavClient) GetObjectBytes(ctx context.Context, key string) ([]byte, 
 }
 
 func (c *WebdavClient) DeleteObject(ctx context.Context, key string) error {
-	resource := c.resourceURL(append([]string{"objects"}, splitObjectKey(key)...)...)
+	if err := c.rejectPreparedStorageHandoff(ctx); err != nil {
+		return err
+	}
+	keySegments, err := splitObjectKey(key)
+	if err != nil {
+		return err
+	}
+	resource := c.resourceURL(append([]string{"objects"}, keySegments...)...)
 	return c.deleteResource(ctx, resource, "删除云端对象")
 }
 
 // ClearPrefix 删除对象前缀对应的集合（WebDAV DELETE 目录即递归），404 视为成功
 func (c *WebdavClient) ClearPrefix(ctx context.Context, prefix string) error {
-	segments := splitObjectKey(prefix)
-	if len(segments) == 0 {
-		return errors.New("prefix is empty")
+	if err := c.rejectPreparedStorageHandoff(ctx); err != nil {
+		return err
+	}
+	segments, err := splitObjectKey(prefix)
+	if err != nil {
+		return err
 	}
 	resource := c.resourceURL(append([]string{"objects"}, segments...)...)
 	return c.deleteResource(ctx, resource, "删除云端对象目录")
 }
 
 func (c *WebdavClient) ClearGameFiles(ctx context.Context, gameID string) error {
+	segments, err := splitObjectKey(gameID)
+	if err != nil || len(segments) != 1 || segments[0] != gameID {
+		return errors.New("游戏 ID 包含非法路径段")
+	}
 	return c.ClearPrefix(ctx, fmt.Sprintf("games/%s/", gameID))
 }
 
 // ---- 用量与校验 ----
 
-// ListObjects 实现 ObjectLister：PROPFIND Depth:1 列举前缀目录下的对象
-// （云端备份列表/自动备份清理使用）。目录不存在按空列表处理，对齐 R2 空前缀行为。
-func (c *WebdavClient) ListObjects(ctx context.Context, prefix string) ([]RemoteObjectInfo, error) {
-	segments := append([]string{"objects"}, splitObjectKey(prefix)...)
-	if len(segments) == 1 {
-		return nil, errors.New("列举前缀为空")
+func decodedWebdavPath(value string) (string, error) {
+	parsed, err := url.Parse(strings.TrimSpace(value))
+	if err != nil {
+		return "", err
 	}
-	result, status, err := c.propfind(ctx, c.resourceURL(segments...), "1", webdavPropfindListBody)
+	decoded, err := url.PathUnescape(parsed.EscapedPath())
+	if err != nil {
+		return "", err
+	}
+	if decoded == "" {
+		return "", errors.New("WebDAV href 路径为空")
+	}
+	if !strings.HasPrefix(decoded, "/") {
+		decoded = "/" + decoded
+	}
+	return strings.TrimRight(decoded, "/"), nil
+}
+
+// ListObjects 实现 ObjectLister：使用重复的 Depth:1 PROPFIND 递归列举前缀对象，
+// 避免依赖部分服务器禁用的 Depth:infinity。目录不存在按空列表处理。
+func (c *WebdavClient) ListObjects(ctx context.Context, prefix string) ([]RemoteObjectInfo, error) {
+	prefixSegments, err := splitObjectKey(prefix)
 	if err != nil {
 		return nil, err
 	}
-	if result == nil {
-		if status == http.StatusNotFound {
-			return nil, nil
-		}
-		return nil, webdavStatusError("列举云端对象", status)
+	normalizedPrefix := strings.Join(prefixSegments, "/")
+	objectRootPath, err := decodedWebdavPath(c.resourceURL("objects"))
+	if err != nil {
+		return nil, fmt.Errorf("解析 WebDAV 对象根路径失败: %w", err)
 	}
 
-	normalizedPrefix := strings.Trim(strings.TrimSpace(prefix), "/")
+	collections := []string{normalizedPrefix}
+	visited := make(map[string]bool)
+	seenObjects := make(map[string]bool)
 	var objects []RemoteObjectInfo
-	for _, entry := range result.Responses {
-		for _, propstat := range entry.Propstats {
-			if !propstatOK(propstat.Status) || propstat.Prop.ResourceType.Collection != nil {
+	for index := 0; index < len(collections); index++ {
+		currentPrefix := collections[index]
+		if visited[currentPrefix] {
+			continue
+		}
+		visited[currentPrefix] = true
+
+		currentSegments, err := splitObjectKey(currentPrefix)
+		if err != nil {
+			return nil, err
+		}
+		segments := append([]string{"objects"}, currentSegments...)
+		result, status, err := c.propfind(ctx, c.resourceURL(segments...), "1", webdavPropfindListBody)
+		if err != nil {
+			return nil, err
+		}
+		if result == nil {
+			if status == http.StatusNotFound {
+				if index == 0 {
+					return nil, nil
+				}
+				return nil, fmt.Errorf("列举云端对象不完整: 已发现的集合 %s 返回 404", currentPrefix)
+			}
+			return nil, webdavStatusError("列举云端对象", status)
+		}
+
+		sawCurrentCollection := false
+		for _, entry := range result.Responses {
+			hrefPath, err := decodedWebdavPath(entry.Href)
+			if err != nil {
+				return nil, fmt.Errorf("列举云端对象时解析 href 失败: %w", err)
+			}
+			objectPathPrefix := objectRootPath + "/"
+			if !strings.HasPrefix(hrefPath, objectPathPrefix) {
 				continue
 			}
-			href := strings.TrimSuffix(strings.TrimSpace(entry.Href), "/")
-			if unescaped, err := url.PathUnescape(href); err == nil {
-				href = unescaped
-			}
-			filename := href
-			if idx := strings.LastIndex(href, "/"); idx >= 0 {
-				filename = href[idx+1:]
-			}
-			if filename == "" {
+			key := strings.TrimPrefix(hrefPath, objectPathPrefix)
+			if key != normalizedPrefix && !strings.HasPrefix(key, normalizedPrefix+"/") {
 				continue
 			}
-			info := RemoteObjectInfo{Key: normalizedPrefix + "/" + filename}
-			if value := strings.TrimSpace(propstat.Prop.GetContentLength); value != "" {
-				if size, err := strconv.ParseInt(value, 10, 64); err == nil && size >= 0 {
+			var successfulPropstats []webdavPropstat
+			var rejectedStatuses []string
+			resourceTypeKnown := false
+			isCollection := false
+			for _, propstat := range entry.Propstats {
+				if propstatOK(propstat.Status) {
+					successfulPropstats = append(successfulPropstats, propstat)
+					if propstat.Prop.ResourceType != nil {
+						currentIsCollection := propstat.Prop.ResourceType.Collection != nil
+						if resourceTypeKnown && currentIsCollection != isCollection {
+							return nil, fmt.Errorf("列举云端对象不完整: %s 的 resourcetype 冲突", key)
+						}
+						resourceTypeKnown = true
+						isCollection = currentIsCollection
+					}
+				} else if statusText := strings.TrimSpace(propstat.Status); statusText != "" {
+					rejectedStatuses = append(rejectedStatuses, statusText)
+				}
+			}
+			if len(successfulPropstats) == 0 {
+				statusText := "无可用属性状态"
+				if len(rejectedStatuses) > 0 {
+					statusText = strings.Join(rejectedStatuses, ", ")
+				}
+				return nil, fmt.Errorf("列举云端对象不完整: %s 返回 %s", key, statusText)
+			}
+			if !resourceTypeKnown {
+				return nil, fmt.Errorf("列举云端对象不完整: %s 缺少可用的 resourcetype", key)
+			}
+			if key == currentPrefix {
+				if !isCollection {
+					return nil, fmt.Errorf("列举云端对象不完整: %s 的当前资源不是集合", currentPrefix)
+				}
+				sawCurrentCollection = true
+				continue
+			}
+			remainder := strings.TrimPrefix(key, currentPrefix+"/")
+			if remainder == key || remainder == "" || strings.Contains(remainder, "/") || remainder == "." || remainder == ".." {
+				continue
+			}
+
+			if isCollection {
+				if !visited[key] {
+					collections = append(collections, key)
+				}
+				continue
+			}
+			if seenObjects[key] {
+				continue
+			}
+			seenObjects[key] = true
+			info := RemoteObjectInfo{Key: key}
+			contentLengthKnown := false
+			for _, propstat := range successfulPropstats {
+				if value := strings.TrimSpace(propstat.Prop.GetContentLength); value != "" {
+					size, err := strconv.ParseInt(value, 10, 64)
+					if err != nil || size < 0 {
+						return nil, fmt.Errorf("列举云端对象不完整: %s 的 getcontentlength 无效", key)
+					}
+					if contentLengthKnown && info.Size != size {
+						return nil, fmt.Errorf("列举云端对象不完整: %s 的 getcontentlength 冲突", key)
+					}
 					info.Size = size
+					contentLengthKnown = true
+				}
+				if value := strings.TrimSpace(propstat.Prop.GetLastModified); value != "" {
+					if parsed, err := http.ParseTime(value); err == nil {
+						info.LastModified = parsed
+					}
 				}
 			}
-			if value := strings.TrimSpace(propstat.Prop.GetLastModified); value != "" {
-				if parsed, err := http.ParseTime(value); err == nil {
-					info.LastModified = parsed
-				}
+			if !contentLengthKnown {
+				return nil, fmt.Errorf("列举云端对象不完整: %s 缺少可用的 getcontentlength", key)
 			}
 			objects = append(objects, info)
-			break
+		}
+		if !sawCurrentCollection {
+			return nil, fmt.Errorf("列举云端对象不完整: 响应未确认当前集合 %s", currentPrefix)
 		}
 	}
 	return objects, nil
@@ -856,11 +1232,11 @@ type webdavPropstat struct {
 }
 
 type webdavProp struct {
-	QuotaUsedBytes   string             `xml:"quota-used-bytes"`
-	GetContentLength string             `xml:"getcontentlength"`
-	GetLastModified  string             `xml:"getlastmodified"`
-	GetETag          string             `xml:"getetag"`
-	ResourceType     webdavResourceType `xml:"resourcetype"`
+	QuotaUsedBytes   string              `xml:"quota-used-bytes"`
+	GetContentLength string              `xml:"getcontentlength"`
+	GetLastModified  string              `xml:"getlastmodified"`
+	GetETag          string              `xml:"getetag"`
+	ResourceType     *webdavResourceType `xml:"resourcetype"`
 }
 
 type webdavResourceType struct {
@@ -943,7 +1319,7 @@ func (c *WebdavClient) sumUsageBytes(ctx context.Context) (int64, error) {
 	count := 0
 	for _, entry := range result.Responses {
 		for _, propstat := range entry.Propstats {
-			if !propstatOK(propstat.Status) || propstat.Prop.ResourceType.Collection != nil {
+			if !propstatOK(propstat.Status) || propstat.Prop.ResourceType == nil || propstat.Prop.ResourceType.Collection != nil {
 				continue
 			}
 			value := strings.TrimSpace(propstat.Prop.GetContentLength)
@@ -976,7 +1352,64 @@ func (c *WebdavClient) FetchAccountUsageBytes(ctx context.Context) (int64, error
 	return c.sumUsageBytes(ctx)
 }
 
-// validateReadWrite 验证连通与认证（PROPFIND root）+ 可写（写删探针文件）
+func (c *WebdavClient) validateConditionalWrites(ctx context.Context, resource string) error {
+	put := func(payload string, headers map[string]string) (int, error) {
+		response, err := c.do(ctx, http.MethodPut, resource, headers, strings.NewReader(payload), int64(len(payload)))
+		if err != nil {
+			return 0, err
+		}
+		status := response.StatusCode
+		discardBody(response)
+		return status, nil
+	}
+
+	status, err := put("gamesync-probe-create", map[string]string{"If-None-Match": "*", "Content-Type": "text/plain"})
+	if err != nil {
+		return err
+	}
+	if status >= 300 {
+		return webdavStatusError("写入 WebDAV 条件探针", status)
+	}
+	status, err = put("gamesync-probe-duplicate", map[string]string{"If-None-Match": "*", "Content-Type": "text/plain"})
+	if err != nil {
+		return err
+	}
+	if status != http.StatusPreconditionFailed {
+		return errors.New(msgWebdavCASUnsupported)
+	}
+
+	body, firstETag, exists, err := c.getResource(ctx, resource, "读取 WebDAV 条件探针")
+	if err != nil {
+		return err
+	}
+	if !exists || string(body) != "gamesync-probe-create" || !isStrongWebdavETag(firstETag) {
+		return errors.New(msgWebdavCASUnsupported)
+	}
+	status, err = put("gamesync-probe-update", map[string]string{"If-Match": firstETag, "Content-Type": "text/plain"})
+	if err != nil {
+		return err
+	}
+	if status >= 300 {
+		return webdavStatusError("更新 WebDAV 条件探针", status)
+	}
+	body, secondETag, exists, err := c.getResource(ctx, resource, "读取 WebDAV 条件探针")
+	if err != nil {
+		return err
+	}
+	if !exists || string(body) != "gamesync-probe-update" || !isStrongWebdavETag(secondETag) || secondETag == firstETag {
+		return errors.New(msgWebdavCASUnsupported)
+	}
+	status, err = put("gamesync-probe-stale", map[string]string{"If-Match": firstETag, "Content-Type": "text/plain"})
+	if err != nil {
+		return err
+	}
+	if status != http.StatusPreconditionFailed {
+		return errors.New(msgWebdavCASUnsupported)
+	}
+	return nil
+}
+
+// validateReadWrite 验证连通与认证、可写能力和目录同步所需的条件写语义。
 func (c *WebdavClient) validateReadWrite(ctx context.Context) error {
 	if err := c.EnsureSchema(ctx); err != nil {
 		return err
@@ -991,24 +1424,23 @@ func (c *WebdavClient) validateReadWrite(ctx context.Context) error {
 	}
 
 	probe := c.resourceURL(fmt.Sprintf(".gamesync-probe-%d", time.Now().UnixNano()))
-	if _, err := c.casPut(ctx, probe, []byte("gamesync probe"), "", true, "写入探针文件", nil); err != nil {
+	defer func() { _ = c.deleteResource(ctx, probe, "删除探针文件") }()
+	if err := c.validateConditionalWrites(ctx, probe); err != nil {
 		return err
 	}
-	return c.deleteResource(ctx, probe, "删除探针文件")
+	return nil
 }
 
-func (c *WebdavClient) ValidateBucketAccess(ctx context.Context) error {
+func (c *WebdavClient) ValidateObjectAccess(ctx context.Context) error {
 	return c.validateReadWrite(ctx)
 }
 
-// VerifyWebdavAccount 连通 + 可写 + 配额探测，回填字段语义对齐 VerifyCloudflareAccount
-func VerifyWebdavAccount(ctx context.Context, account CloudflareAccount) (CloudflareAccount, error) {
+// VerifyWebdavAccount 校验连通、可写能力并探测远端用量。
+func VerifyWebdavAccount(ctx context.Context, account StorageAccount) (StorageAccount, error) {
 	verified := account
 	now := time.Now()
 	verified.LastVerifiedAt = &now
-	verified.TokenExpiresAt = nil
 	verified.LastError = ""
-	verified.UsageWarning = ""
 
 	client, err := NewWebdavClient(account)
 	if err != nil {
@@ -1022,7 +1454,6 @@ func VerifyWebdavAccount(ctx context.Context, account CloudflareAccount) (Cloudf
 
 	usedBytes, err := client.FetchAccountUsageBytes(ctx)
 	if err != nil {
-		verified.UsageWarning = err.Error()
 		return verified, nil
 	}
 	verified.UsedBytes = usedBytes

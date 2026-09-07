@@ -14,17 +14,41 @@ const (
 )
 
 type AppState struct {
-	Device             DeviceInfo             `json:"device"`
-	Accounts           []CloudflareAccount    `json:"accounts"`
-	Games              []Game                 `json:"games"`
-	Preferences        Preferences            `json:"preferences"`
-	Activities         []SyncActivity         `json:"activities"`
-	RecoveryStatus     RecoveryStatus         `json:"recoveryStatus"`
-	Tombstones         CatalogTombstones      `json:"tombstones,omitempty"`
-	CatalogSync        CatalogSyncStatus      `json:"catalogSync,omitempty"`
-	StorageGeneration  int64                  `json:"storageGeneration,omitempty"`
-	LastStorageHandoff *StorageHandoff        `json:"lastStorageHandoff,omitempty"`
-	StorageMigration   *StorageMigrationState `json:"storageMigration,omitempty"`
+	Device              DeviceInfo             `json:"device"`
+	Accounts            []StorageAccount       `json:"accounts"`
+	Games               []Game                 `json:"games"`
+	PendingGameCleanups []PendingGameCleanup   `json:"pendingGameCleanups,omitempty"`
+	Preferences         Preferences            `json:"preferences"`
+	Activities          []SyncActivity         `json:"activities"`
+	RecoveryStatus      RecoveryStatus         `json:"recoveryStatus"`
+	Tombstones          CatalogTombstones      `json:"tombstones,omitempty"`
+	CatalogSync         CatalogSyncStatus      `json:"catalogSync,omitempty"`
+	StorageGeneration   int64                  `json:"storageGeneration,omitempty"`
+	LastStorageHandoff  *StorageHandoff        `json:"lastStorageHandoff,omitempty"`
+	StorageMigration    *StorageMigrationState `json:"storageMigration,omitempty"`
+}
+
+// PendingGameCleanup is the durable, local transaction journal for deleting a
+// game. The catalog tombstone must be observed on CatalogAccountID before any
+// remote payload is removed. Per-target completion flags make every cleanup
+// step idempotent and resumable after a crash or restart.
+type PendingGameCleanup struct {
+	GameID                string          `json:"gameId"`
+	GameName              string          `json:"gameName,omitempty"`
+	DeletedAt             time.Time       `json:"deletedAt" ts_type:"string"`
+	CatalogAccountID      string          `json:"catalogAccountId,omitempty"`
+	StorageAccountID      string          `json:"storageAccountId,omitempty"`
+	CoverAccountID        string          `json:"coverAccountId,omitempty"`
+	BackupAccountIDs      []string        `json:"backupAccountIds,omitempty"`
+	TombstoneConfirmed    bool            `json:"tombstoneConfirmed,omitempty"`
+	CatalogRecordsCleared bool            `json:"catalogRecordsCleared,omitempty"`
+	SaveObjectsCleared    bool            `json:"saveObjectsCleared,omitempty"`
+	CoverObjectsCleared   bool            `json:"coverObjectsCleared,omitempty"`
+	BackupObjectsCleared  map[string]bool `json:"backupObjectsCleared,omitempty" ts_type:"Record<string, boolean>"`
+	LocalArtifactsCleared bool            `json:"localArtifactsCleared,omitempty"`
+	Attempts              int             `json:"attempts,omitempty"`
+	NextRetryAt           *time.Time      `json:"nextRetryAt,omitempty" ts_type:"string | null"`
+	LastError             string          `json:"lastError,omitempty"`
 }
 
 type DashboardSnapshot struct {
@@ -69,29 +93,21 @@ type Preferences struct {
 	GameCardModeUpdatedAt         time.Time `json:"gameCardModeUpdatedAt,omitempty" ts_type:"string"`
 }
 
-type CloudflareAccount struct {
+type StorageAccount struct {
 	ID                  string     `json:"id"`
 	Name                string     `json:"name"`
-	AccountID           string     `json:"accountId"`
-	APIToken            string     `json:"apiToken"`
-	D1DatabaseID        string     `json:"d1DatabaseId"`
-	R2Bucket            string     `json:"r2Bucket"`
-	R2AccessKeyID       string     `json:"r2AccessKeyId"`
-	R2SecretAccessKey   string     `json:"r2SecretAccessKey"`
-	Provider            string     `json:"provider,omitempty"`  // "cloudflare"(默认/空) | "webdav"
-	WebdavURL           string     `json:"webdavUrl,omitempty"` // 例 https://dav.example.com/remote.php/dav/files/user
-	WebdavUsername      string     `json:"webdavUsername,omitempty"`
-	WebdavPassword      string     `json:"webdavPassword,omitempty"` // 建议用应用专用密码
-	WebdavRoot          string     `json:"webdavRoot,omitempty"`     // 服务器上的根目录，默认 "GameSync"
+	WebdavURL           string     `json:"webdavUrl"`
+	WebdavUsername      string     `json:"webdavUsername"`
+	WebdavPassword      string     `json:"webdavPassword,omitempty"`
+	WebdavRoot          string     `json:"webdavRoot"`
 	IsPrimary           bool       `json:"isPrimary"`
 	Enabled             bool       `json:"enabled"`
 	UsedBytes           int64      `json:"usedBytes"`
 	LastVerifiedAt      *time.Time `json:"lastVerifiedAt,omitempty" ts_type:"string | null"`
-	TokenExpiresAt      *time.Time `json:"tokenExpiresAt,omitempty" ts_type:"string | null"`
 	LastError           string     `json:"lastError,omitempty"`
-	UsageWarning        string     `json:"usageWarning,omitempty"`
 	VerificationState   string     `json:"verificationState,omitempty"`
 	CredentialsBackedUp bool       `json:"credentialsBackedUp,omitempty"`
+	CredentialRevision  string     `json:"credentialRevision,omitempty"`
 	CatalogUpdatedAt    time.Time  `json:"catalogUpdatedAt,omitempty" ts_type:"string"`
 }
 
@@ -115,13 +131,13 @@ type CatalogSyncStatus struct {
 }
 
 type RemoteCatalog struct {
-	Accounts          []CloudflareAccount `json:"accounts"`
-	Games             []Game              `json:"games"`
-	Preferences       *RemotePreferences  `json:"preferences,omitempty"`
-	Tombstones        CatalogTombstones   `json:"tombstones,omitempty"`
-	Revision          int64               `json:"revision,omitempty"`
-	StorageGeneration int64               `json:"storageGeneration,omitempty"`
-	Handoff           *StorageHandoff     `json:"handoff,omitempty"`
+	Accounts          []StorageAccount   `json:"accounts"`
+	Games             []Game             `json:"games"`
+	Preferences       *RemotePreferences `json:"preferences,omitempty"`
+	Tombstones        CatalogTombstones  `json:"tombstones,omitempty"`
+	Revision          int64              `json:"revision,omitempty"`
+	StorageGeneration int64              `json:"storageGeneration,omitempty"`
+	Handoff           *StorageHandoff    `json:"handoff,omitempty"`
 }
 
 const (
@@ -130,12 +146,14 @@ const (
 
 	MigrationPhaseCopying         = "copying"
 	MigrationPhaseTargetReady     = "target_ready"
+	MigrationPhaseCancelPending   = "cancel_pending_cleanup"
 	MigrationPhaseSourceCommitted = "source_committed"
 	MigrationPhaseLocalCommitted  = "local_committed"
 
-	MigrationItemPending  = "pending"
-	MigrationItemCopied   = "copied"
-	MigrationItemVerified = "verified"
+	MigrationItemPending     = "pending"
+	MigrationItemCopied      = "copied"
+	MigrationItemVerified    = "verified"
+	MigrationItemUnavailable = "unavailable"
 )
 
 type StorageHandoff struct {
@@ -149,32 +167,40 @@ type StorageHandoff struct {
 }
 
 type StorageMigrationItem struct {
-	Kind            string `json:"kind"`
-	GameID          string `json:"gameId"`
-	SourceAccountID string `json:"sourceAccountId,omitempty"`
-	SourceKey       string `json:"sourceKey,omitempty"`
-	LocalPath       string `json:"localPath,omitempty"`
-	TargetKey       string `json:"targetKey"`
-	SHA256          string `json:"sha256"`
-	Size            int64  `json:"size"`
-	Status          string `json:"status"`
-	LastError       string `json:"lastError,omitempty"`
+	Kind              string `json:"kind"`
+	GameID            string `json:"gameId"`
+	SourceAccountID   string `json:"sourceAccountId,omitempty"`
+	SourceKey         string `json:"sourceKey,omitempty"`
+	LocalPath         string `json:"localPath,omitempty"`
+	TargetKey         string `json:"targetKey"`
+	SHA256            string `json:"sha256"`
+	Size              int64  `json:"size"`
+	Status            string `json:"status"`
+	LastError         string `json:"lastError,omitempty"`
+	UnavailableReason string `json:"unavailableReason,omitempty"`
+	Discarded         bool   `json:"discarded,omitempty"`
 }
 
 type StorageMigrationState struct {
-	TransactionID         string                 `json:"transactionId"`
-	SourceAccountID       string                 `json:"sourceAccountId"`
-	TargetAccountID       string                 `json:"targetAccountId"`
-	Phase                 string                 `json:"phase"`
-	SourceRevision        int64                  `json:"sourceRevision"`
-	SourceManifestVersion map[string]int         `json:"sourceManifestVersion,omitempty"`
-	LocalManifestHash     map[string]string      `json:"localManifestHash,omitempty"`
-	Generation            int64                  `json:"generation"`
-	Items                 []StorageMigrationItem `json:"items"`
-	TargetGames           []Game                 `json:"targetGames,omitempty"`
-	ConflictGameID        string                 `json:"conflictGameId,omitempty"`
-	LastError             string                 `json:"lastError,omitempty"`
-	UpdatedAt             time.Time              `json:"updatedAt" ts_type:"string"`
+	TransactionID          string                 `json:"transactionId"`
+	SourceAccountID        string                 `json:"sourceAccountId"`
+	TargetAccountID        string                 `json:"targetAccountId"`
+	Phase                  string                 `json:"phase"`
+	SourceRevision         int64                  `json:"sourceRevision"`
+	SourceManifestVersion  map[string]int         `json:"sourceManifestVersion,omitempty"`
+	LocalManifestHash      map[string]string      `json:"localManifestHash,omitempty"`
+	TargetRevision         int64                  `json:"targetRevision"`
+	TargetManifestVersion  map[string]int         `json:"targetManifestVersion,omitempty"`
+	TargetManifestTokens   map[string]string      `json:"targetManifestTokens,omitempty"`
+	TargetHandoff          StorageHandoff         `json:"targetHandoff,omitempty"`
+	TargetBaselineCaptured bool                   `json:"targetBaselineCaptured,omitempty"`
+	TargetChanged          bool                   `json:"targetChanged,omitempty"`
+	Generation             int64                  `json:"generation"`
+	Items                  []StorageMigrationItem `json:"items"`
+	TargetGames            []Game                 `json:"targetGames,omitempty"`
+	ConflictGameID         string                 `json:"conflictGameId,omitempty"`
+	LastError              string                 `json:"lastError,omitempty"`
+	UpdatedAt              time.Time              `json:"updatedAt" ts_type:"string"`
 }
 
 type RemotePreferences struct {
@@ -206,52 +232,55 @@ type CatalogTombstones struct {
 }
 
 type Game struct {
-	ID                     string                 `json:"id"`
-	Name                   string                 `json:"name"`
-	InstallPath            string                 `json:"installPath"`
-	SavePath               string                 `json:"savePath"`
-	CoverPath              string                 `json:"coverPath"`
-	CoverSourceType        string                 `json:"coverSourceType,omitempty"`
-	CoverSource            string                 `json:"coverSource,omitempty"`
-	CoverLocalPath         string                 `json:"coverLocalPath,omitempty"`
-	CoverCloudAccountID    string                 `json:"coverCloudAccountId,omitempty"`
-	CoverCloudKey          string                 `json:"coverCloudKey,omitempty"`
-	CoverMimeType          string                 `json:"coverMimeType,omitempty"`
-	CoverUpdatedAt         time.Time              `json:"coverUpdatedAt,omitempty" ts_type:"string"`
-	Description            string                 `json:"description"`
-	Released               string                 `json:"released"`
-	Rating                 float64                `json:"rating"`
-	RatingTop              int                    `json:"ratingTop"`
-	Metacritic             int                    `json:"metacritic"`
-	Genres                 []string               `json:"genres"`
-	Platforms              []string               `json:"platforms"`
-	IsSteam                bool                   `json:"isSteam"`
-	Developers             []string               `json:"developers"`
-	Publishers             []string               `json:"publishers"`
-	Website                string                 `json:"website"`
-	RawgID                 int                    `json:"rawgId"`
-	RawgSlug               string                 `json:"rawgSlug"`
-	RawgURL                string                 `json:"rawgUrl"`
-	RawgTags               []string               `json:"rawgTags"`
-	Tags                   []string               `json:"tags"`
-	StorageAccountID       string                 `json:"storageAccountId"`
-	AutoBackupAccountID    string                 `json:"autoBackupAccountId,omitempty"`
-	BackupStorageAccountID string                 `json:"backupStorageAccountId"`
-	BackupLocations        map[string]string      `json:"backupLocations,omitempty" ts_type:"Record<string, string>"`
-	BackupRegistry         []BackupRecord         `json:"backupRegistry,omitempty"`
-	LaunchRestoreOverride  *LaunchRestoreOverride `json:"launchRestoreOverride,omitempty"`
-	BackupCount            int                    `json:"backupCount,omitempty"`
-	Sync                   SyncConfig             `json:"sync"`
-	Anchor                 SyncAnchor             `json:"anchor"`
-	LastSync               *SyncSummary           `json:"lastSync,omitempty"`
-	PlayTime               float64                `json:"playTime"`
-	LastPlayed             *time.Time             `json:"lastPlayed,omitempty" ts_type:"string | null"`
-	CatalogUpdatedAt       time.Time              `json:"catalogUpdatedAt,omitempty" ts_type:"string"`
-	MetadataUpdatedAt      time.Time              `json:"metadataUpdatedAt,omitempty" ts_type:"string"`
-	TagsUpdatedAt          time.Time              `json:"tagsUpdatedAt,omitempty" ts_type:"string"`
-	SyncConfigUpdatedAt    time.Time              `json:"syncConfigUpdatedAt,omitempty" ts_type:"string"`
-	StorageUpdatedAt       time.Time              `json:"storageUpdatedAt,omitempty" ts_type:"string"`
-	RuntimeUpdatedAt       time.Time              `json:"runtimeUpdatedAt,omitempty" ts_type:"string"`
+	ID                        string                 `json:"id"`
+	Name                      string                 `json:"name"`
+	InstallPath               string                 `json:"installPath"`
+	SavePath                  string                 `json:"savePath"`
+	CoverPath                 string                 `json:"coverPath"`
+	CoverSourceType           string                 `json:"coverSourceType,omitempty"`
+	CoverSource               string                 `json:"coverSource,omitempty"`
+	CoverLocalPath            string                 `json:"coverLocalPath,omitempty"`
+	CoverCloudAccountID       string                 `json:"coverCloudAccountId,omitempty"`
+	CoverCloudKey             string                 `json:"coverCloudKey,omitempty"`
+	CoverMimeType             string                 `json:"coverMimeType,omitempty"`
+	CoverUpdatedAt            time.Time              `json:"coverUpdatedAt,omitempty" ts_type:"string"`
+	Description               string                 `json:"description"`
+	Released                  string                 `json:"released"`
+	Rating                    float64                `json:"rating"`
+	RatingTop                 int                    `json:"ratingTop"`
+	Metacritic                int                    `json:"metacritic"`
+	Genres                    []string               `json:"genres"`
+	Platforms                 []string               `json:"platforms"`
+	IsSteam                   bool                   `json:"isSteam"`
+	SteamAppID                string                 `json:"steamAppId,omitempty"`
+	ManagementDisabled        bool                   `json:"managementDisabled,omitempty"`
+	Developers                []string               `json:"developers"`
+	Publishers                []string               `json:"publishers"`
+	Website                   string                 `json:"website"`
+	RawgID                    int                    `json:"rawgId"`
+	RawgSlug                  string                 `json:"rawgSlug"`
+	RawgURL                   string                 `json:"rawgUrl"`
+	RawgTags                  []string               `json:"rawgTags"`
+	Tags                      []string               `json:"tags"`
+	StorageAccountID          string                 `json:"storageAccountId"`
+	AutoBackupAccountID       string                 `json:"autoBackupAccountId,omitempty"`
+	BackupStorageAccountID    string                 `json:"backupStorageAccountId"`
+	BackupLocations           map[string]string      `json:"backupLocations,omitempty" ts_type:"Record<string, string>"`
+	BackupRegistry            []BackupRecord         `json:"backupRegistry,omitempty"`
+	LaunchRestoreOverride     *LaunchRestoreOverride `json:"launchRestoreOverride,omitempty"`
+	BackupCount               int                    `json:"backupCount,omitempty"`
+	Sync                      SyncConfig             `json:"sync"`
+	Anchor                    SyncAnchor             `json:"anchor"`
+	LastSync                  *SyncSummary           `json:"lastSync,omitempty"`
+	PlayTime                  float64                `json:"playTime"`
+	LastPlayed                *time.Time             `json:"lastPlayed,omitempty" ts_type:"string | null"`
+	CatalogUpdatedAt          time.Time              `json:"catalogUpdatedAt,omitempty" ts_type:"string"`
+	MetadataUpdatedAt         time.Time              `json:"metadataUpdatedAt,omitempty" ts_type:"string"`
+	TagsUpdatedAt             time.Time              `json:"tagsUpdatedAt,omitempty" ts_type:"string"`
+	SyncConfigUpdatedAt       time.Time              `json:"syncConfigUpdatedAt,omitempty" ts_type:"string"`
+	StorageUpdatedAt          time.Time              `json:"storageUpdatedAt,omitempty" ts_type:"string"`
+	SteamIntegrationUpdatedAt time.Time              `json:"steamIntegrationUpdatedAt,omitempty" ts_type:"string"`
+	RuntimeUpdatedAt          time.Time              `json:"runtimeUpdatedAt,omitempty" ts_type:"string"`
 }
 
 type BackupRecord struct {
@@ -269,6 +298,8 @@ type BackupRecord struct {
 	PendingDelete             bool       `json:"pendingDelete,omitempty"`
 	DeletedAt                 *time.Time `json:"deletedAt,omitempty" ts_type:"string | null"`
 	DeleteRetryAt             *time.Time `json:"deleteRetryAt,omitempty" ts_type:"string | null"`
+	RetryCount                int        `json:"retryCount,omitempty"`
+	NextRetryAt               *time.Time `json:"nextRetryAt,omitempty" ts_type:"string | null"`
 	LastError                 string     `json:"lastError,omitempty"`
 	LastDeleteError           string     `json:"lastDeleteError,omitempty"`
 }
@@ -290,6 +321,7 @@ type Backup struct {
 	Status                    string    `json:"status,omitempty"`
 	LocalExists               bool      `json:"localExists,omitempty"`
 	CloudExists               bool      `json:"cloudExists,omitempty"`
+	Availability              string    `json:"availability"`
 	PendingDelete             bool      `json:"pendingDelete,omitempty"`
 	LastError                 string    `json:"lastError,omitempty"`
 	LastDeleteError           string    `json:"lastDeleteError,omitempty"`
@@ -311,6 +343,10 @@ type LaunchRestoreOverride struct {
 }
 
 const (
+	BackupAvailabilityUnknown     = "unknown"
+	BackupAvailabilityAvailable   = "available"
+	BackupAvailabilityUnavailable = "unavailable"
+
 	BackupStatusReady         = "ready"
 	BackupStatusPendingUpload = "pending_upload"
 	BackupStatusPendingDelete = "pending_delete"
@@ -329,14 +365,17 @@ type SyncAnchor struct {
 	LastRemoteVersion int          `json:"lastRemoteVersion"`
 	LastManifest      SyncManifest `json:"lastManifest"`
 	StorageAccountID  string       `json:"storageAccountId,omitempty"`
-	// PendingRemoteCleanups 记录已被新版本替换、等待延迟删除的 R2 对象，
-	// 给其他设备进行中的下载留宽限期（本地状态，不上传云端目录）
+	// Legacy cleanup intents are discarded on successful sync. Content-addressed
+	// objects cannot be safely collected without coordinating remote writers.
 	PendingRemoteCleanups []PendingRemoteCleanup `json:"pendingRemoteCleanups,omitempty"`
 }
 
 type PendingRemoteCleanup struct {
-	SHA256     string    `json:"sha256"`
-	ReplacedAt time.Time `json:"replacedAt" ts_type:"string"`
+	SHA256      string     `json:"sha256"`
+	ReplacedAt  time.Time  `json:"replacedAt" ts_type:"string"`
+	Attempts    int        `json:"attempts,omitempty"`
+	NextRetryAt *time.Time `json:"nextRetryAt,omitempty" ts_type:"string | null"`
+	LastError   string     `json:"lastError,omitempty"`
 }
 
 type SyncManifest struct {
@@ -434,9 +473,9 @@ type SyncBatchResult struct {
 }
 
 type StorageSwitchRequest struct {
-	ExistingAccountID string             `json:"existingAccountId,omitempty"`
-	NewAccount        *CloudflareAccount `json:"newAccount,omitempty"`
-	UseLocalData      bool               `json:"useLocalData,omitempty"`
+	ExistingAccountID string          `json:"existingAccountId,omitempty"`
+	NewAccount        *StorageAccount `json:"newAccount,omitempty"`
+	UseLocalData      bool            `json:"useLocalData,omitempty"`
 }
 
 type StorageSwitchResult struct {
@@ -448,12 +487,14 @@ type StorageSwitchResult struct {
 }
 
 type StorageMigrationResumeRequest struct {
-	TransactionID  string `json:"transactionId"`
-	GameID         string `json:"gameId"`
-	ConflictChoice string `json:"conflictChoice"`
+	TransactionID             string `json:"transactionId"`
+	GameID                    string `json:"gameId"`
+	ConflictChoice            string `json:"conflictChoice"`
+	DiscardUnavailableBackups bool   `json:"discardUnavailableBackups,omitempty"`
 }
 
 type RemoteManifestRecord struct {
+	Token           string       `json:"-"`
 	GameID          string       `json:"gameId"`
 	Version         int          `json:"version"`
 	Manifest        SyncManifest `json:"manifest"`

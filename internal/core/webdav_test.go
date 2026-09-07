@@ -23,27 +23,31 @@ type fakeDavFile struct {
 }
 
 type fakeDavServer struct {
-	mu          sync.Mutex
-	files       map[string]*fakeDavFile
-	collections map[string]bool
-	noETag      bool // 不返回 ETag 且忽略条件头，模拟不支持 CAS 的服务器
-	quotaUsed   int64
-	etagSeq     int
-	methodCount map[string]int
-	afterGet    func(path string) // GET 响应之后触发，模拟并发写
-	afterPut    func(path string) // PUT 成功之后触发，模拟无 ETag 场景的并发写
-	username    string
-	password    string
+	mu                     sync.Mutex
+	files                  map[string]*fakeDavFile
+	collections            map[string]bool
+	noETag                 bool // 不返回 ETag 且忽略条件头，模拟不支持 CAS 的服务器
+	quotaUsed              int64
+	etagSeq                int
+	methodCount            map[string]int
+	propfindDepths         []string
+	propfindStatuses       map[string]int
+	rejectInfinitePropfind bool
+	afterGet               func(path string) // GET 响应之后触发，模拟并发写
+	afterPut               func(path string) // PUT 成功之后触发，模拟无 ETag 场景的并发写
+	username               string
+	password               string
 }
 
 func newFakeDavServer() *fakeDavServer {
 	return &fakeDavServer{
-		files:       map[string]*fakeDavFile{},
-		collections: map[string]bool{"/": true},
-		quotaUsed:   -1,
-		methodCount: map[string]int{},
-		username:    "alice",
-		password:    "secret",
+		files:            map[string]*fakeDavFile{},
+		collections:      map[string]bool{"/": true},
+		quotaUsed:        -1,
+		methodCount:      map[string]int{},
+		propfindStatuses: map[string]int{},
+		username:         "alice",
+		password:         "secret",
 	}
 }
 
@@ -61,6 +65,28 @@ func (s *fakeDavServer) setFile(path string, data []byte) {
 	defer s.mu.Unlock()
 	s.etagSeq++
 	s.files[path] = &fakeDavFile{data: data, etag: fmt.Sprintf("%q", fmt.Sprintf("v%d", s.etagSeq))}
+}
+
+func (s *fakeDavServer) setPropfindStatus(path string, status int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if status == 0 {
+		delete(s.propfindStatuses, path)
+		return
+	}
+	s.propfindStatuses[path] = status
+}
+
+func (s *fakeDavServer) setRejectInfinitePropfind(reject bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.rejectInfinitePropfind = reject
+}
+
+func (s *fakeDavServer) propfindDepthSnapshot() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.propfindDepths...)
 }
 
 func (s *fakeDavServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -189,6 +215,16 @@ func (s *fakeDavServer) handleDelete(w http.ResponseWriter, path string) {
 func (s *fakeDavServer) handlePropfind(w http.ResponseWriter, r *http.Request, path string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	depth := r.Header.Get("Depth")
+	s.propfindDepths = append(s.propfindDepths, depth)
+	if s.rejectInfinitePropfind && depth == "infinity" {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	if status := s.propfindStatuses[path]; status != 0 {
+		w.WriteHeader(status)
+		return
+	}
 	isCollection := s.collections[path]
 	file := s.files[path]
 	if !isCollection && file == nil {
@@ -199,21 +235,26 @@ func (s *fakeDavServer) handlePropfind(w http.ResponseWriter, r *http.Request, p
 	var builder strings.Builder
 	builder.WriteString(`<?xml version="1.0"?><d:multistatus xmlns:d="DAV:">`)
 	if isCollection {
-		builder.WriteString(`<d:response><d:href>` + path + `</d:href><d:propstat><d:status>HTTP/1.1 200 OK</d:status><d:prop><d:resourcetype><d:collection/></d:resourcetype>`)
-		if s.quotaUsed >= 0 {
-			fmt.Fprintf(&builder, `<d:quota-used-bytes>%d</d:quota-used-bytes>`, s.quotaUsed)
-		}
-		builder.WriteString(`</d:prop></d:propstat></d:response>`)
+		writeFakeDavCollectionProp(&builder, path, s.quotaUsed)
 	} else {
 		writeFakeDavFileProp(&builder, path, file, !s.noETag)
 	}
-	if (r.Header.Get("Depth") == "1" || r.Header.Get("Depth") == "infinity") && isCollection {
+	if (depth == "1" || depth == "infinity") && isCollection {
 		prefix := path + "/"
+		for key := range s.collections {
+			if key == path || !strings.HasPrefix(key, prefix) {
+				continue
+			}
+			if depth == "1" && parentOf(key) != path {
+				continue
+			}
+			writeFakeDavCollectionProp(&builder, key, -1)
+		}
 		for key, entry := range s.files {
 			if !strings.HasPrefix(key, prefix) {
 				continue
 			}
-			if r.Header.Get("Depth") == "1" && parentOf(key) != path {
+			if depth == "1" && parentOf(key) != path {
 				continue
 			}
 			writeFakeDavFileProp(&builder, key, entry, !s.noETag)
@@ -224,6 +265,14 @@ func (s *fakeDavServer) handlePropfind(w http.ResponseWriter, r *http.Request, p
 	w.Header().Set("Content-Type", "application/xml; charset=utf-8")
 	w.WriteHeader(http.StatusMultiStatus)
 	_, _ = io.WriteString(w, builder.String())
+}
+
+func writeFakeDavCollectionProp(builder *strings.Builder, path string, quotaUsed int64) {
+	builder.WriteString(`<d:response><d:href>` + path + `</d:href><d:propstat><d:status>HTTP/1.1 200 OK</d:status><d:prop><d:resourcetype><d:collection/></d:resourcetype>`)
+	if quotaUsed >= 0 {
+		fmt.Fprintf(builder, `<d:quota-used-bytes>%d</d:quota-used-bytes>`, quotaUsed)
+	}
+	builder.WriteString(`</d:prop></d:propstat></d:response>`)
 }
 
 func writeFakeDavFileProp(builder *strings.Builder, path string, file *fakeDavFile, includeETag bool) {
@@ -238,8 +287,7 @@ func writeFakeDavFileProp(builder *strings.Builder, path string, file *fakeDavFi
 
 func newTestWebdavClient(t *testing.T, serverURL string) *WebdavClient {
 	t.Helper()
-	client, err := NewWebdavClient(CloudflareAccount{
-		Provider:       ProviderWebdav,
+	client, err := NewWebdavClient(StorageAccount{
 		WebdavURL:      serverURL,
 		WebdavUsername: "alice",
 		WebdavPassword: "secret",
@@ -284,7 +332,7 @@ func TestWebdavEnsureSchemaIdempotent(t *testing.T) {
 	}
 }
 
-func TestWebdavSaveRemoteCatalogRevisionAndConflictRetry(t *testing.T) {
+func TestWebdavSaveRemoteCatalogRevisionAndConflictHandling(t *testing.T) {
 	fake, server := startFakeDav(t)
 	ctx := context.Background()
 	client := newTestWebdavClient(t, server.URL)
@@ -300,9 +348,10 @@ func TestWebdavSaveRemoteCatalogRevisionAndConflictRetry(t *testing.T) {
 
 	catalog := RemoteCatalog{
 		Games: []Game{{ID: "g1", Name: "游戏一", CatalogUpdatedAt: time.Now()}},
-		Accounts: []CloudflareAccount{{
+		Accounts: []StorageAccount{{
 			ID: "acc1", Name: "主账号", IsPrimary: true,
-			APIToken: "plain-secret-token", CatalogUpdatedAt: time.Now(),
+			WebdavURL: "https://dav.example.test", WebdavUsername: "user",
+			WebdavPassword: "plain-secret-password", CatalogUpdatedAt: time.Now(),
 		}},
 		Preferences: &RemotePreferences{
 			AutoSyncOnLaunch:              true,
@@ -335,7 +384,7 @@ func TestWebdavSaveRemoteCatalogRevisionAndConflictRetry(t *testing.T) {
 
 	// 明文密钥不得进入远端目录文件
 	stored := string(fake.files[fakeCatalogPath].data)
-	if strings.Contains(stored, "plain-secret-token") {
+	if strings.Contains(stored, "plain-secret-password") {
 		t.Fatalf("stored catalog leaks plaintext api token: %s", stored)
 	}
 	if !strings.Contains(stored, "rawg-preference-secret") || !strings.Contains(stored, "sgdb-preference-secret") {
@@ -358,7 +407,7 @@ func TestWebdavSaveRemoteCatalogRevisionAndConflictRetry(t *testing.T) {
 		t.Fatalf("credentials not retained across saves: %v, err %v", loadedCreds, err)
 	}
 
-	// 412 冲突重试：客户端 GET 之后另一端把 revision 抬到 9，If-Match 必 412，重读后写出 10
+	// 412 冲突必须交给上层重新拉取合并，不能拿旧目录换新 ETag 后覆盖并发写入。
 	var once sync.Once
 	fake.afterGet = func(path string) {
 		if path != fakeCatalogPath {
@@ -369,10 +418,18 @@ func TestWebdavSaveRemoteCatalogRevisionAndConflictRetry(t *testing.T) {
 		})
 	}
 	revision, err = client.SaveRemoteCatalog(ctx, catalog, credentials, device)
-	if err != nil || revision != 10 {
-		t.Fatalf("conflicted save revision = %d, err = %v; want 10", revision, err)
+	if err == nil || revision != 0 {
+		t.Fatalf("conflicted save revision = %d, err = %v; want conflict", revision, err)
 	}
 	fake.afterGet = nil
+	concurrent, _, err := client.LoadRemoteCatalog(ctx)
+	if err != nil || concurrent.Revision != 9 || len(concurrent.Games) != 0 {
+		t.Fatalf("conflicting write was overwritten: %+v, err = %v", concurrent, err)
+	}
+	revision, err = client.SaveRemoteCatalog(ctx, catalog, credentials, device)
+	if err != nil || revision != 10 {
+		t.Fatalf("explicit retry revision = %d, err = %v; want 10", revision, err)
+	}
 
 	if revision, err := client.IncrementCatalogRevision(ctx); err != nil || revision != 11 {
 		t.Fatalf("IncrementCatalogRevision = %d, err = %v; want 11", revision, err)
@@ -389,6 +446,39 @@ func TestWebdavSaveRemoteCatalogRevisionAndConflictRetry(t *testing.T) {
 		loaded.Preferences.GameCardMode != GameCardModeOverlayHover ||
 		loaded.Preferences.RawgAPIKey != "rawg-preference-secret" || loaded.Preferences.SteamGridDBAPIKey != "sgdb-preference-secret" {
 		t.Fatalf("LoadRemoteCatalog preferences = %+v", loaded.Preferences)
+	}
+}
+
+func TestSanitizeRemoteCatalogOmitsRetiredAccountAndCredential(t *testing.T) {
+	deletedAt := time.Now()
+	retired := StorageAccount{
+		ID: "retired", WebdavURL: "https://dav.example.test", WebdavUsername: "user", WebdavPassword: "local-only-secret",
+		CredentialRevision: "credential-revision", CatalogUpdatedAt: deletedAt.Add(-time.Minute),
+	}
+	catalog := sanitizeRemoteCatalog(RemoteCatalog{
+		Accounts:   []StorageAccount{retired},
+		Tombstones: CatalogTombstones{Accounts: map[string]time.Time{retired.ID: deletedAt}},
+	})
+	if len(catalog.Accounts) != 0 {
+		t.Fatalf("retired local credential row leaked into remote catalog: %+v", catalog.Accounts)
+	}
+	credentials := mergeWebdavCredentials(
+		map[string]EncryptedCredentialBlob{retired.ID: {AccountRevision: retired.CredentialRevision, Ciphertext: "old-ciphertext"}},
+		nil,
+		catalog.Accounts,
+	)
+	if len(credentials) != 0 {
+		t.Fatalf("retired account credential blob was preserved remotely: %+v", credentials)
+	}
+
+	readded := retired
+	readded.CatalogUpdatedAt = deletedAt.Add(time.Minute)
+	catalog = sanitizeRemoteCatalog(RemoteCatalog{
+		Accounts:   []StorageAccount{readded},
+		Tombstones: CatalogTombstones{Accounts: map[string]time.Time{retired.ID: deletedAt}},
+	})
+	if len(catalog.Accounts) != 1 || catalog.Accounts[0].ID != retired.ID {
+		t.Fatalf("newer explicit account re-add was suppressed: %+v", catalog.Accounts)
 	}
 }
 
@@ -491,51 +581,32 @@ func TestWebdavSaveRemoteManifestIfVersion(t *testing.T) {
 	}
 }
 
-func TestWebdavNoETagWriteReadFallback(t *testing.T) {
+func TestMergeWebdavCredentialsDropsBlobFromOldAccountRevision(t *testing.T) {
+	oldBlob := EncryptedCredentialBlob{Version: 1, AccountRevision: "revision-1", Ciphertext: "old"}
+	current := StorageAccount{ID: "account-1", CredentialRevision: "revision-2"}
+
+	merged := mergeWebdavCredentials(
+		map[string]EncryptedCredentialBlob{current.ID: oldBlob}, nil, []StorageAccount{current},
+	)
+
+	if _, exists := merged[current.ID]; exists {
+		t.Fatalf("stale credential blob was preserved: %+v", merged[current.ID])
+	}
+}
+
+func TestWebdavRejectsServerWithoutConditionalETagWrites(t *testing.T) {
 	fake, server := startFakeDav(t)
 	fake.noETag = true
 	ctx := context.Background()
 	client := newTestWebdavClient(t, server.URL)
 
+	if err := client.ValidateAccess(ctx); err == nil || !strings.Contains(err.Error(), "ETag") {
+		t.Fatalf("ValidateAccess error = %v; want conditional ETag rejection", err)
+	}
+
 	catalog := RemoteCatalog{Games: []Game{{ID: "g1", CatalogUpdatedAt: time.Now()}}}
-	device := DeviceInfo{ID: "dev1"}
-
-	revision, err := client.SaveRemoteCatalog(ctx, catalog, nil, device)
-	if err != nil || revision != 1 {
-		t.Fatalf("no-etag first save = %d, err = %v; want 1", revision, err)
-	}
-	revision, err = client.SaveRemoteCatalog(ctx, catalog, nil, device)
-	if err != nil || revision != 2 {
-		t.Fatalf("no-etag second save = %d, err = %v; want 2", revision, err)
-	}
-
-	// 写后读校验发现并发覆盖（读回 revision 与本次写入不符）→ 重读重试
-	var once sync.Once
-	fake.afterPut = func(path string) {
-		if path != fakeCatalogPath {
-			return
-		}
-		once.Do(func() {
-			fake.setFile(fakeCatalogPath, []byte(`{"revision":99,"catalog":{"accounts":[],"games":[]}}`))
-		})
-	}
-	revision, err = client.SaveRemoteCatalog(ctx, catalog, nil, device)
-	if err != nil || revision != 100 {
-		t.Fatalf("no-etag conflicted save = %d, err = %v; want 100", revision, err)
-	}
-	fake.afterPut = nil
-
-	// 无 ETag 服务器上的清单版本控制同样走写后读回退
-	record := RemoteManifestRecord{
-		GameID:   "g1",
-		Version:  1,
-		Manifest: SyncManifest{Version: 1, Hash: "h1"},
-	}
-	if err := client.SaveRemoteManifestIfVersion(ctx, record, 0); err != nil {
-		t.Fatalf("no-etag manifest create failed: %v", err)
-	}
-	if loaded, err := client.LoadRemoteManifest(ctx, "g1"); err != nil || loaded.Version != 1 {
-		t.Fatalf("no-etag manifest load = %+v, err = %v", loaded, err)
+	if revision, err := client.SaveRemoteCatalog(ctx, catalog, nil, DeviceInfo{ID: "dev1"}); err == nil || revision != 0 || !strings.Contains(err.Error(), "ETag") {
+		t.Fatalf("no-etag catalog save = %d, err = %v; want rejection", revision, err)
 	}
 }
 
@@ -568,6 +639,12 @@ func TestWebdavListRemoteManifestHeadsUsesETags(t *testing.T) {
 	}
 	if propfinds != 1 || gets != 0 {
 		t.Fatalf("requests: PROPFIND=%d GET=%d", propfinds, gets)
+	}
+	for _, head := range heads {
+		record, err := client.LoadRemoteManifest(ctx, head.GameID)
+		if err != nil || record.Token != head.Token {
+			t.Fatalf("manifest token is not bound to its GET response: record=%+v head=%+v err=%v", record, head, err)
+		}
 	}
 }
 
@@ -669,6 +746,226 @@ func TestWebdavObjectRoundtrip(t *testing.T) {
 	}
 }
 
+func TestWebdavListObjectsRecursesWithDepthOneAndPreservesKeys(t *testing.T) {
+	fake, server := startFakeDav(t)
+	fake.setRejectInfinitePropfind(true)
+	ctx := context.Background()
+	client := newTestWebdavClient(t, server.URL)
+
+	testCases := []struct {
+		key     string
+		content string
+	}{
+		{key: "backups/game-1/backup_manual_same.zip", content: "legacy"},
+		{key: "backups/game-1/device-a/backup_manual_same.zip", content: "device-a"},
+		{key: "backups/game-1/device-b/backup_auto_other.zip", content: "device-b-content"},
+	}
+	for index, testCase := range testCases {
+		source := filepath.Join(t.TempDir(), fmt.Sprintf("backup-%d.zip", index))
+		if err := os.WriteFile(source, []byte(testCase.content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := client.PutObjectFromFile(ctx, testCase.key, source); err != nil {
+			t.Fatalf("put %s failed: %v", testCase.key, err)
+		}
+	}
+
+	objects, err := client.ListObjects(ctx, "backups/game-1/")
+	if err != nil {
+		t.Fatalf("ListObjects failed: %v", err)
+	}
+	got := make(map[string]int64, len(objects))
+	for _, object := range objects {
+		got[object.Key] = object.Size
+	}
+	if len(got) != len(testCases) {
+		t.Fatalf("objects = %+v; want %d complete keys", objects, len(testCases))
+	}
+	for _, testCase := range testCases {
+		if size, ok := got[testCase.key]; !ok || size != int64(len(testCase.content)) {
+			t.Errorf("object %q = (size %d, exists %v); want size %d", testCase.key, size, ok, len(testCase.content))
+		}
+	}
+
+	depths := fake.propfindDepthSnapshot()
+	if len(depths) != 3 {
+		t.Fatalf("PROPFIND depths = %v; want one request for game and each device collection", depths)
+	}
+	for _, depth := range depths {
+		if depth != "1" {
+			t.Fatalf("PROPFIND depths = %v; recursive listing must use only Depth: 1", depths)
+		}
+	}
+}
+
+func TestWebdavListObjectsIgnoresDuplicateAndOutOfPrefixCollections(t *testing.T) {
+	var mu sync.Mutex
+	var requested []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		requested = append(requested, r.URL.Path)
+		mu.Unlock()
+		if r.Method != "PROPFIND" || r.Header.Get("Depth") != "1" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+		w.WriteHeader(http.StatusMultiStatus)
+		switch r.URL.Path {
+		case "/GameSync/objects/backups/game-1":
+			_, _ = io.WriteString(w, `<?xml version="1.0"?><d:multistatus xmlns:d="DAV:">
+				<d:response><d:href>/GameSync/objects/backups/game-1/</d:href><d:propstat><d:status>HTTP/1.1 200 OK</d:status><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>
+				<d:response><d:href>/GameSync/objects/backups/game-1/device-a/</d:href><d:propstat><d:status>HTTP/1.1 200 OK</d:status><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>
+				<d:response><d:href>/GameSync/objects/backups/game-1/device-a/</d:href><d:propstat><d:status>HTTP/1.1 200 OK</d:status><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>
+				<d:response><d:href>/GameSync/objects/backups/game-10/device-b/</d:href><d:propstat><d:status>HTTP/1.1 200 OK</d:status><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>
+			</d:multistatus>`)
+		case "/GameSync/objects/backups/game-1/device-a":
+			_, _ = io.WriteString(w, `<?xml version="1.0"?><d:multistatus xmlns:d="DAV:">
+				<d:response><d:href>/GameSync/objects/backups/game-1/device-a/</d:href><d:propstat><d:status>HTTP/1.1 200 OK</d:status><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>
+				<d:response><d:href>/GameSync/objects/backups/game-1/device-a/backup.zip</d:href><d:propstat><d:status>HTTP/1.1 200 OK</d:status><d:prop><d:resourcetype/><d:getcontentlength>7</d:getcontentlength></d:prop></d:propstat></d:response>
+				<d:response><d:href>/GameSync/objects/backups/game-1/device-a/backup.zip</d:href><d:propstat><d:status>HTTP/1.1 200 OK</d:status><d:prop><d:resourcetype/><d:getcontentlength>7</d:getcontentlength></d:prop></d:propstat></d:response>
+			</d:multistatus>`)
+		default:
+			_, _ = io.WriteString(w, `<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"/>`)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	client := newTestWebdavClient(t, server.URL)
+	objects, err := client.ListObjects(context.Background(), "backups/game-1/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(objects) != 1 || objects[0].Key != "backups/game-1/device-a/backup.zip" || objects[0].Size != 7 {
+		t.Fatalf("objects = %+v; want one in-prefix object", objects)
+	}
+	mu.Lock()
+	gotRequests := append([]string(nil), requested...)
+	mu.Unlock()
+	if len(gotRequests) != 2 || gotRequests[0] != "/GameSync/objects/backups/game-1" || gotRequests[1] != "/GameSync/objects/backups/game-1/device-a" {
+		t.Fatalf("PROPFIND paths = %v; want only unique in-prefix collections", gotRequests)
+	}
+}
+
+func TestWebdavListObjectsHandlesMissingCollectionsAndPropagatesErrors(t *testing.T) {
+	fake, server := startFakeDav(t)
+	ctx := context.Background()
+	client := newTestWebdavClient(t, server.URL)
+
+	objects, err := client.ListObjects(ctx, "backups/missing/")
+	if err != nil || len(objects) != 0 {
+		t.Fatalf("missing prefix objects = %+v, err = %v; want empty result", objects, err)
+	}
+
+	source := filepath.Join(t.TempDir(), "backup.zip")
+	if err := os.WriteFile(source, []byte("backup"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.PutObjectFromFile(ctx, "backups/game-1/device-a/backup.zip", source); err != nil {
+		t.Fatal(err)
+	}
+	childPath := "/GameSync/objects/backups/game-1/device-a"
+	fake.setPropfindStatus(childPath, http.StatusNotFound)
+	if _, err := client.ListObjects(ctx, "backups/game-1/"); err == nil || !strings.Contains(err.Error(), "404") {
+		t.Fatalf("vanished child error = %v; want incomplete 404", err)
+	}
+
+	fake.setPropfindStatus(childPath, http.StatusForbidden)
+	if _, err := client.ListObjects(ctx, "backups/game-1/"); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("child 403 error = %v; want propagated 403", err)
+	}
+}
+
+func TestWebdavListObjectsRejectsIncompleteMultistatusEntries(t *testing.T) {
+	tests := []struct {
+		name     string
+		response string
+		want     string
+	}{
+		{
+			name: "in-prefix propstat forbidden",
+			response: `<?xml version="1.0"?><d:multistatus xmlns:d="DAV:">
+				<d:response><d:href>/GameSync/objects/backups/game-1</d:href><d:propstat><d:status>HTTP/1.1 200 OK</d:status><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>
+				<d:response><d:href>/GameSync/objects/backups/game-1/backup.zip</d:href><d:propstat><d:status>HTTP/1.1 403 Forbidden</d:status><d:prop><d:resourcetype/></d:prop></d:propstat></d:response>
+			</d:multistatus>`,
+			want: "403",
+		},
+		{
+			name: "invalid href",
+			response: `<?xml version="1.0"?><d:multistatus xmlns:d="DAV:">
+				<d:response><d:href>/GameSync/objects/backups/game-1</d:href><d:propstat><d:status>HTTP/1.1 200 OK</d:status><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>
+				<d:response><d:href>/GameSync/objects/backups/game-1/%zz</d:href><d:propstat><d:status>HTTP/1.1 200 OK</d:status><d:prop><d:resourcetype/></d:prop></d:propstat></d:response>
+			</d:multistatus>`,
+			want: "href",
+		},
+		{
+			name: "resource type unavailable",
+			response: `<?xml version="1.0"?><d:multistatus xmlns:d="DAV:">
+				<d:response><d:href>/GameSync/objects/backups/game-1</d:href><d:propstat><d:status>HTTP/1.1 200 OK</d:status><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>
+				<d:response><d:href>/GameSync/objects/backups/game-1/device-a</d:href>
+					<d:propstat><d:status>HTTP/1.1 200 OK</d:status><d:prop><d:getlastmodified>Thu, 27 Aug 2026 00:00:00 GMT</d:getlastmodified></d:prop></d:propstat>
+					<d:propstat><d:status>HTTP/1.1 404 Not Found</d:status><d:prop><d:resourcetype/></d:prop></d:propstat>
+				</d:response>
+			</d:multistatus>`,
+			want: "resourcetype",
+		},
+		{
+			name: "current collection response missing",
+			response: `<?xml version="1.0"?><d:multistatus xmlns:d="DAV:">
+				<d:response><d:href>/GameSync/objects/backups/game-1/backup.zip</d:href><d:propstat><d:status>HTTP/1.1 200 OK</d:status><d:prop><d:resourcetype/><d:getcontentlength>7</d:getcontentlength></d:prop></d:propstat></d:response>
+			</d:multistatus>`,
+			want: "当前集合",
+		},
+		{
+			name: "content length missing",
+			response: `<?xml version="1.0"?><d:multistatus xmlns:d="DAV:">
+				<d:response><d:href>/GameSync/objects/backups/game-1</d:href><d:propstat><d:status>HTTP/1.1 200 OK</d:status><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>
+				<d:response><d:href>/GameSync/objects/backups/game-1/backup.zip</d:href><d:propstat><d:status>HTTP/1.1 200 OK</d:status><d:prop><d:resourcetype/></d:prop></d:propstat></d:response>
+			</d:multistatus>`,
+			want: "getcontentlength",
+		},
+		{
+			name: "content length invalid",
+			response: `<?xml version="1.0"?><d:multistatus xmlns:d="DAV:">
+				<d:response><d:href>/GameSync/objects/backups/game-1</d:href><d:propstat><d:status>HTTP/1.1 200 OK</d:status><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>
+				<d:response><d:href>/GameSync/objects/backups/game-1/backup.zip</d:href><d:propstat><d:status>HTTP/1.1 200 OK</d:status><d:prop><d:resourcetype/><d:getcontentlength>not-a-number</d:getcontentlength></d:prop></d:propstat></d:response>
+			</d:multistatus>`,
+			want: "getcontentlength",
+		},
+		{
+			name: "content length property failed",
+			response: `<?xml version="1.0"?><d:multistatus xmlns:d="DAV:">
+				<d:response><d:href>/GameSync/objects/backups/game-1</d:href><d:propstat><d:status>HTTP/1.1 200 OK</d:status><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>
+				<d:response><d:href>/GameSync/objects/backups/game-1/backup.zip</d:href>
+					<d:propstat><d:status>HTTP/1.1 200 OK</d:status><d:prop><d:resourcetype/></d:prop></d:propstat>
+					<d:propstat><d:status>HTTP/1.1 404 Not Found</d:status><d:prop><d:getcontentlength/></d:prop></d:propstat>
+				</d:response>
+			</d:multistatus>`,
+			want: "getcontentlength",
+		},
+	}
+
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != "PROPFIND" || r.Header.Get("Depth") != "1" {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+				w.WriteHeader(http.StatusMultiStatus)
+				_, _ = io.WriteString(w, testCase.response)
+			}))
+			t.Cleanup(server.Close)
+
+			client := newTestWebdavClient(t, server.URL)
+			if _, err := client.ListObjects(context.Background(), "backups/game-1/"); err == nil || !strings.Contains(strings.ToLower(err.Error()), strings.ToLower(testCase.want)) {
+				t.Fatalf("ListObjects error = %v; want %q", err, testCase.want)
+			}
+		})
+	}
+}
+
 func TestWebdavValidateAccessAndUsage(t *testing.T) {
 	fake, server := startFakeDav(t)
 	ctx := context.Background()
@@ -677,8 +974,8 @@ func TestWebdavValidateAccessAndUsage(t *testing.T) {
 	if err := client.ValidateAccess(ctx); err != nil {
 		t.Fatalf("ValidateAccess failed: %v", err)
 	}
-	if err := client.ValidateBucketAccess(ctx); err != nil {
-		t.Fatalf("ValidateBucketAccess failed: %v", err)
+	if err := client.ValidateObjectAccess(ctx); err != nil {
+		t.Fatalf("ValidateObjectAccess failed: %v", err)
 	}
 	// 探针文件写后即删，不残留
 	for path := range fake.files {
@@ -705,8 +1002,7 @@ func TestWebdavValidateAccessAndUsage(t *testing.T) {
 	}
 
 	// 认证失败给出中文提示
-	badClient, err := NewWebdavClient(CloudflareAccount{
-		Provider:       ProviderWebdav,
+	badClient, err := NewWebdavClient(StorageAccount{
 		WebdavURL:      server.URL,
 		WebdavUsername: "alice",
 		WebdavPassword: "wrong",
@@ -720,8 +1016,7 @@ func TestWebdavValidateAccessAndUsage(t *testing.T) {
 
 	// VerifyWebdavAccount 成功回填 usedBytes，失败回填 lastError
 	fake.quotaUsed = 4096
-	verified, err := VerifyWebdavAccount(ctx, CloudflareAccount{
-		Provider:       ProviderWebdav,
+	verified, err := VerifyWebdavAccount(ctx, StorageAccount{
 		WebdavURL:      server.URL,
 		WebdavUsername: "alice",
 		WebdavPassword: "secret",
@@ -729,8 +1024,7 @@ func TestWebdavValidateAccessAndUsage(t *testing.T) {
 	if err != nil || verified.LastError != "" || verified.UsedBytes != 4096 || verified.LastVerifiedAt == nil {
 		t.Fatalf("VerifyWebdavAccount = %+v, err = %v", verified, err)
 	}
-	failed, err := VerifyWebdavAccount(ctx, CloudflareAccount{
-		Provider:       ProviderWebdav,
+	failed, err := VerifyWebdavAccount(ctx, StorageAccount{
 		WebdavURL:      server.URL,
 		WebdavUsername: "alice",
 		WebdavPassword: "wrong",
@@ -740,12 +1034,124 @@ func TestWebdavValidateAccessAndUsage(t *testing.T) {
 	}
 }
 
+func TestVerifyWebdavAccountPreservesPasswordWhitespace(t *testing.T) {
+	fake := newFakeDavServer()
+	fake.password = " secret "
+	server := httptest.NewServer(fake)
+	t.Cleanup(server.Close)
+	account := StorageAccount{
+		WebdavURL: server.URL, WebdavUsername: "alice", WebdavPassword: " secret ", WebdavRoot: "GameSync",
+	}
+
+	verified, err := VerifyWebdavAccount(context.Background(), account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if verified.WebdavPassword != account.WebdavPassword {
+		t.Fatalf("verified password = %q, want exact input", verified.WebdavPassword)
+	}
+}
+
+func TestWebdavObjectOperationsRejectUnsafeKeys(t *testing.T) {
+	_, server := startFakeDav(t)
+	client := newTestWebdavClient(t, server.URL)
+	ctx := context.Background()
+	localPath := filepath.Join(t.TempDir(), "object.bin")
+	if err := os.WriteFile(localPath, []byte("content"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	unsafeKeys := []string{"", ".", "..", "games/../catalog/catalog.json", "games//object", `games\\object`}
+	for _, key := range unsafeKeys {
+		t.Run(strings.ReplaceAll(key, "/", "_"), func(t *testing.T) {
+			operations := []func() error{
+				func() error { return client.PutObjectFromFile(ctx, key, localPath) },
+				func() error { return client.DownloadObjectToFile(ctx, key, filepath.Join(t.TempDir(), "download")) },
+				func() error { _, err := client.GetObjectBytes(ctx, key); return err },
+				func() error { return client.DeleteObject(ctx, key) },
+				func() error { return client.ClearPrefix(ctx, key) },
+				func() error { _, err := client.ListObjects(ctx, key); return err },
+			}
+			for index, operation := range operations {
+				if err := operation(); err == nil || !strings.Contains(err.Error(), "对象键") {
+					t.Fatalf("operation %d with key %q error = %v; want unsafe key rejection", index, key, err)
+				}
+			}
+		})
+	}
+}
+
+func TestIsStrongWebdavETagAcceptsOnlySingleQuotedEntityTag(t *testing.T) {
+	tests := []struct {
+		etag string
+		want bool
+	}{
+		{etag: `"revision-1"`, want: true},
+		{etag: `""`, want: true},
+		{etag: ` "opaque,tag" `, want: true},
+		{etag: ""},
+		{etag: "*"},
+		{etag: `W/"revision-1"`},
+		{etag: `revision-1`},
+		{etag: `"old", "new"`},
+		{etag: `"old", *`},
+		{etag: "\"line\nfeed\""},
+		{etag: `"embedded"quote"`},
+	}
+	for _, test := range tests {
+		if got := isStrongWebdavETag(test.etag); got != test.want {
+			t.Errorf("isStrongWebdavETag(%q) = %v; want %v", test.etag, got, test.want)
+		}
+	}
+}
+
+func TestSingleWebdavETagHeaderRejectsMultipleFields(t *testing.T) {
+	header := http.Header{}
+	header.Add("ETag", `"revision-1"`)
+	if got := singleWebdavETagHeader(header); got != `"revision-1"` {
+		t.Fatalf("single ETag = %q", got)
+	}
+	header.Add("ETag", `"revision-2"`)
+	if got := singleWebdavETagHeader(header); got != "" {
+		t.Fatalf("multiple ETags = %q; want rejection", got)
+	}
+}
+
+func TestWebdavClearGameFilesRejectsUnsafeGameIDs(t *testing.T) {
+	_, server := startFakeDav(t)
+	client := newTestWebdavClient(t, server.URL)
+	ctx := context.Background()
+	for _, gameID := range []string{"", ".", "..", "/", "g1/", "/g1", "games/g1", `..\\outside`, " g1"} {
+		if err := client.ClearGameFiles(ctx, gameID); err == nil || !strings.Contains(err.Error(), "游戏 ID") {
+			t.Errorf("ClearGameFiles(%q) error = %v; want unsafe game ID rejection", gameID, err)
+		}
+	}
+}
+
+func TestWebdavManifestOperationsRejectUnsafeGameIDs(t *testing.T) {
+	_, server := startFakeDav(t)
+	client := newTestWebdavClient(t, server.URL)
+	ctx := context.Background()
+	for _, gameID := range []string{"", ".", "..", "../outside", `..\\outside`, "game/child"} {
+		operations := []func() error{
+			func() error { _, err := client.LoadRemoteManifest(ctx, gameID); return err },
+			func() error { return client.SaveRemoteManifest(ctx, RemoteManifestRecord{GameID: gameID}) },
+			func() error { return client.SaveRemoteManifestIfVersion(ctx, RemoteManifestRecord{GameID: gameID}, 0) },
+			func() error { return client.ClearGameRecords(ctx, gameID) },
+		}
+		for index, operation := range operations {
+			if err := operation(); err == nil {
+				t.Errorf("manifest operation %d accepted unsafe game ID %q", index, gameID)
+			}
+		}
+	}
+}
+
 func TestNewWebdavClientValidation(t *testing.T) {
-	if _, err := NewWebdavClient(CloudflareAccount{Provider: ProviderWebdav}); err == nil || err.Error() != msgWebdavConfigIncomplete {
+	if _, err := NewWebdavClient(StorageAccount{}); err == nil || err.Error() != msgWebdavConfigIncomplete {
 		t.Fatalf("missing fields err = %v; want %s", err, msgWebdavConfigIncomplete)
 	}
-	if _, err := NewWebdavClient(CloudflareAccount{
-		Provider:       ProviderWebdav,
+	if _, err := NewWebdavClient(StorageAccount{
 		WebdavURL:      "ftp://example.com/dav",
 		WebdavUsername: "u",
 		WebdavPassword: "p",
@@ -753,8 +1159,7 @@ func TestNewWebdavClientValidation(t *testing.T) {
 		t.Fatalf("invalid url err = %v; want %s", err, msgWebdavURLInvalid)
 	}
 	// 默认根目录 GameSync；自定义多级根目录逐段生效
-	client, err := NewWebdavClient(CloudflareAccount{
-		Provider:       ProviderWebdav,
+	client, err := NewWebdavClient(StorageAccount{
 		WebdavURL:      "https://dav.example.com/remote.php/dav/files/user/",
 		WebdavUsername: "u",
 		WebdavPassword: "p",
@@ -765,8 +1170,7 @@ func TestNewWebdavClientValidation(t *testing.T) {
 	if got := client.resourceURL("catalog", "catalog.json"); got != "https://dav.example.com/remote.php/dav/files/user/GameSync/catalog/catalog.json" {
 		t.Fatalf("resourceURL = %s", got)
 	}
-	nested, err := NewWebdavClient(CloudflareAccount{
-		Provider:       ProviderWebdav,
+	nested, err := NewWebdavClient(StorageAccount{
 		WebdavURL:      "https://dav.example.com",
 		WebdavUsername: "u",
 		WebdavPassword: "p",

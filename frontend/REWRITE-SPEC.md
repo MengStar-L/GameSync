@@ -29,7 +29,7 @@
 无侧栏。**单条顶部带 Chrome**（高 52px，兼作无边框窗口标题栏）：
 
 ```
-[◆ GameSync 品牌]  [游戏库] [标签] [云账号] [动态] [设置]   (拖拽空隙)   [搜索胶囊] [同步全部⟳] [状态点] [—][□][×]
+[◆ GameSync 品牌]  [游戏库] [Steam] [标签] [WebDAV] [动态] [设置]   (拖拽空隙)   [搜索胶囊] [同步全部⟳] [状态点] [—][□][×]
 ```
 
 页面（router key）：
@@ -40,11 +40,12 @@
 - `game` 游戏详情页（`{ id }` 或 `{ id: null }`=新建）：非弹窗，整页路由。
   顶部返回条 + 大封面 + Fraunces 标题 + 统计带（总时长/上次游玩/备份数/上次同步）；
   下方两个分区页签：**资料**（描述阅读/编辑、RAWG 拉取、SGDB 封面、平台开关、路径、
-  账号、冲突策略、标签编辑）与**存档备份**（列表/新建/恢复/删除，进度与事件驱动刷新）。
+  WebDAV 连接、冲突策略、标签编辑）与**存档备份**（列表/新建/恢复/删除，进度与事件驱动刷新）。
   RAWG/SGDB 搜索用居中对话框。
 - `tags` 标签：标签纸片墙（数量徽记、固定/取消固定 → 固定标签会出现在库页筛选行），右键菜单。
-- `accounts` 云账号：账号"票券"卡（撕票齿孔分隔线视觉），验证/编辑/删除/启用；
-  新建与编辑用右侧滑出抽屉表单（drawer）。
+- `accounts` WebDAV：连接"票券"卡（撕票齿孔分隔线视觉），展示服务器、根目录、用户名、
+  已用空间、验证及启用状态；新建与编辑用右侧滑出抽屉表单（drawer）。可保存多个连接，
+  但只能通过完整迁移流程把另一个 WebDAV namespace 切换为主连接。
 - `activity` 动态：顶部统计带（Fraunces 大数字：总游戏/成功率/待处理冲突/云端用量）＋
   垂直时间线（状态色点 + 纸片条目）。
 - `settings` 设置：左锚点目录 + 右分区（本地路径/设备信息/软件更新/同步偏好/架构说明/备份与恢复）。
@@ -155,13 +156,16 @@ skeleton(cls)                     // 骨架屏块
   `catalog:sync_state`({status,message}) `catalog:sync_failed` `state:updated`(AppState 整包替换)。
 - 运行状态胶囊（library 卡片与 hero 上）：由 store.runtimeStatus 驱动，tone:
   playing（青蓝）/syncing（青蓝呼吸）/success（鼠尾草，3s 自清）/warn。
-- 账号：第一个为主账号（D1 索引中心），`SaveAccount` 后端自动命名；`VerifyAccount(id)`
-  期间卡片进入验证中态；`verificationState==='valid'` 且无 lastError 才算有效。
+- WebDAV 连接：第一个连接为主连接，后续连接默认停用；`SaveAccount` 只提交
+  `id/name/webdavUrl/webdavUsername/webdavPassword/webdavRoot/enabled` 白名单。
+  `VerifyAccount(id)` 期间卡片进入验证中态；`verificationState==='valid'` 且无 lastError 才算有效。
+  `SwitchStoragePrimary` / `ResumeStorageMigration` / `CancelStorageMigration` 负责 WebDAV 到 WebDAV
+  的完整迁移、恢复与取消；页面不提供直接把备用连接设为主连接的入口。
 - 偏好字段见 models.ts Preferences（favoriteGames/pinnedTags/tagOrder 都在偏好里，
   动作层负责读改写回 SavePreferences）。
 - 更新：`CheckForUpdates` → status（`update_available` 等）→ `DownloadUpdate` → `ApplyUpdateAndRestart`。
-- 首启：`IsFirstLaunch()` true → welcome 接管；恢复= `ImportAppBackup()`；手动配置 →
-  跳转 accounts 页并自动开新建抽屉；跳过直接进库。
+- 首启：`IsFirstLaunch()` true → welcome 接管；恢复= `ImportAppBackup()`；配置 WebDAV →
+  直接跳转 accounts 页并自动开新建抽屉；跳过直接进库。
 - 窗控：最小化 `WindowMinimise`、最大化切换 `WindowToggleMaximise`、关闭 `WindowHide`（隐藏到托盘）。
 
 ## 5. 铁律
@@ -170,7 +174,7 @@ skeleton(cls)                     // 骨架屏块
 2. 所有颜色/圆角/阴影/缓动引用 tokens.css 变量；禁止硬编码色值。
 3. 视图之间零 import、CSS 前缀隔离；通用组件只出现在 components.css / ui.js。
 4. 所有用户可见文案为简体中文；日期用 fmtTime、体积用 fmtBytes。
-5. 空状态必须设计（无游戏/无标签/无账号/无动态/搜索无结果），用纸纹插画感 + 引导按钮。
+5. 空状态必须设计（无游戏/无标签/无 WebDAV/无动态/搜索无结果），用纸纹插画感 + 引导按钮。
 6. 每个视图先渲染骨架屏再填充异步数据（如备份列表）。
 7. 桌面窗口 ≥1200px，无需移动端；但 1200~2560px 网格需自适应。
 8. mock 模式（浏览器）下所有页面与流程必须可完整走通 —— 这是验收方式。

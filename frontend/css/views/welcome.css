@@ -99,49 +99,13 @@
   animation: page-in var(--t-slow) var(--ease) 240ms backwards;
 }
 
-/* ---------- 步骤切换（三选卡 ↔ 选择存储方式） ---------- */
+/* ---------- 欢迎动作 ---------- */
 
 .wel-step {
   display: flex;
   flex-direction: column;
   align-items: center;
   width: 100%;
-}
-
-.wel-step.off {
-  display: none;
-}
-
-.wel-step-bar {
-  display: flex;
-  justify-content: flex-start;
-  width: 100%;
-  margin-top: 34px;
-  animation: page-in var(--t-slow) var(--ease) backwards;
-}
-
-.wel-back {
-  color: var(--ink-2);
-}
-
-.wel-back svg {
-  width: 15px;
-  height: 15px;
-}
-
-.wel-step-title {
-  margin-top: 4px;
-  font-family: var(--font-display);
-  font-size: 21px;
-  font-weight: 600;
-  animation: page-in var(--t-slow) var(--ease) 60ms backwards;
-}
-
-.wel-step-sub {
-  margin-top: 8px;
-  font-size: 13px;
-  color: var(--ink-2);
-  animation: page-in var(--t-slow) var(--ease) 120ms backwards;
 }
 
 /* ---------- 三张选择卡 ---------- */
@@ -165,21 +129,6 @@
 
 .wel-cards > :nth-child(3) {
   animation-delay: 500ms;
-}
-
-/* 两张 provider 大卡：窄两列居中；子步骤入场节拍比首屏快 */
-.wel-cards-2 {
-  grid-template-columns: repeat(2, 1fr);
-  max-width: 660px;
-  margin-top: 30px;
-}
-
-.wel-cards.wel-cards-2 > :nth-child(1) {
-  animation-delay: 180ms;
-}
-
-.wel-cards.wel-cards-2 > :nth-child(2) {
-  animation-delay: 260ms;
 }
 
 .wel-card {

@@ -4,6 +4,7 @@
 // ============================================================
 
 import * as App from "../wailsjs/go/main/App.js";
+import { ClipboardSetText } from "../wailsjs/runtime/runtime.js";
 import { createMockBackend } from "./mock.js";
 
 const isWails = Boolean(window.go?.main?.App || window.runtime);
@@ -13,10 +14,12 @@ const BINDING_NAMES = [
   "Bootstrap",
   "CancelStorageMigration",
   "CheckForUpdates",
+  "CleanupUnavailableGameBackup",
   "CreateGameBackup",
   "DeleteAccount",
   "DeleteGame",
   "DeleteGameBackup",
+  "DiscoverSteamGames",
   "DownloadUpdate",
   "ExportAppBackup",
   "GetAppInfo",
@@ -26,6 +29,8 @@ const BINDING_NAMES = [
   "ImportAppBackup",
   "IsFirstLaunch",
   "LaunchAndMonitorGame",
+  "ListSteamExecutableCandidates",
+  "ManageSteamGame",
   "OpenPath",
   "PickFile",
   "PickFolder",
@@ -33,6 +38,7 @@ const BINDING_NAMES = [
   "ReorderGames",
   "RequestDeleteGame",
   "ResolveCoverSource",
+  "ResolveSteamSaveDirectoryHint",
   "RestoreFromPrimary",
   "RestoreGameBackup",
   "ResumeStorageMigration",
@@ -45,6 +51,7 @@ const BINDING_NAMES = [
   "SearchSteamGridDBGames",
   "SetRecoveryPassword",
   "SwitchStoragePrimary",
+  "UnmanageSteamGame",
   "UpdateSidebarNavOrder",
   "UpdateTagOrder",
   "VerifyAccount",
@@ -59,6 +66,17 @@ for (const name of BINDING_NAMES) {
     ? (...args) => App[name](...args)
     : (...args) => mock.call(name, ...args);
 }
+
+api.copyText = async (value) => {
+  const text = String(value ?? "");
+  if (isWails) {
+    const copied = await ClipboardSetText(text);
+    if (!copied) throw new Error("无法写入系统剪贴板");
+    return;
+  }
+  if (!navigator.clipboard?.writeText) throw new Error("当前浏览器不支持剪贴板写入");
+  await navigator.clipboard.writeText(text);
+};
 
 /* ---------------- 事件订阅 ---------------- */
 

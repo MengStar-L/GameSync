@@ -10,15 +10,6 @@ func protectAppStateSecrets(state AppState) (AppState, error) {
 	protected := cloneState(state)
 	for index := range protected.Accounts {
 		var err error
-		if protected.Accounts[index].APIToken, err = protectStateSecret(protected.Accounts[index].APIToken); err != nil {
-			return AppState{}, err
-		}
-		if protected.Accounts[index].R2AccessKeyID, err = protectStateSecret(protected.Accounts[index].R2AccessKeyID); err != nil {
-			return AppState{}, err
-		}
-		if protected.Accounts[index].R2SecretAccessKey, err = protectStateSecret(protected.Accounts[index].R2SecretAccessKey); err != nil {
-			return AppState{}, err
-		}
 		if protected.Accounts[index].WebdavPassword, err = protectStateSecret(protected.Accounts[index].WebdavPassword); err != nil {
 			return AppState{}, err
 		}
@@ -39,15 +30,6 @@ func unprotectAppStateSecrets(state *AppState) error {
 	}
 	for index := range state.Accounts {
 		var err error
-		if state.Accounts[index].APIToken, err = unprotectStateSecret(state.Accounts[index].APIToken); err != nil {
-			return err
-		}
-		if state.Accounts[index].R2AccessKeyID, err = unprotectStateSecret(state.Accounts[index].R2AccessKeyID); err != nil {
-			return err
-		}
-		if state.Accounts[index].R2SecretAccessKey, err = unprotectStateSecret(state.Accounts[index].R2SecretAccessKey); err != nil {
-			return err
-		}
 		if state.Accounts[index].WebdavPassword, err = unprotectStateSecret(state.Accounts[index].WebdavPassword); err != nil {
 			return err
 		}

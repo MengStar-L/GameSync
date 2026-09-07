@@ -168,11 +168,20 @@ export function toast(message, tone = "ok") {
 
 // 打开中的 overlay 栈：Escape 只作用于栈顶，避免一次按键连关全部叠层
 const overlayStack = [];
+let overlayId = 0;
 
 function openOverlay({ mode = "dialog", width, title, render, onClose }) {
   const layer = document.getElementById("layer-overlay");
+  const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const titleId = `overlay-title-${++overlayId}`;
   const overlay = h("div", { class: `overlay${mode === "drawer" ? " drawer-mode" : ""}` });
-  const panel = h("div", { class: mode === "drawer" ? "drawer" : "dialog" });
+  const panel = h("div", {
+    class: mode === "drawer" ? "drawer" : "dialog",
+    role: "dialog",
+    "aria-modal": "true",
+    "aria-labelledby": titleId,
+    tabindex: "-1",
+  });
   if (width) panel.style.width = typeof width === "number" ? `${width}px` : width;
 
   let closed = false;
@@ -185,19 +194,48 @@ function openOverlay({ mode = "dialog", width, title, render, onClose }) {
     document.removeEventListener("keydown", onKey);
     window.setTimeout(() => overlay.remove(), 260);
     onClose?.(result);
+    if (previousFocus?.isConnected) previousFocus.focus();
   };
   const onKey = (e) => {
-    if (e.key !== "Escape") return;
-    // 仅栈顶响应；截断后续 document 级监听，防止同一次按键穿透到底层 overlay
     if (overlayStack[overlayStack.length - 1] !== overlay) return;
-    e.stopImmediatePropagation();
-    close();
+    if (e.key === "Escape") {
+      // 仅栈顶响应；截断后续 document 级监听，防止同一次按键穿透到底层 overlay
+      e.stopImmediatePropagation();
+      close();
+      return;
+    }
+    if (e.key !== "Tab") return;
+    const focusable = [...panel.querySelectorAll(
+      'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [href], [tabindex]:not([tabindex="-1"])',
+    )].filter(
+      (element) =>
+        !element.hidden &&
+        !element.closest("[hidden]") &&
+        element.getAttribute("aria-hidden") !== "true",
+    );
+    if (!focusable.length) {
+      e.preventDefault();
+      panel.focus();
+      return;
+    }
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    if (!panel.contains(document.activeElement)) {
+      e.preventDefault();
+      (e.shiftKey ? last : first).focus();
+    } else if (e.shiftKey && document.activeElement === first) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault();
+      first.focus();
+    }
   };
 
   const head = h(
     "div",
     { class: "dialog-head" },
-    h("h2", { class: "dialog-title" }, title || ""),
+    h("h2", { class: "dialog-title", id: titleId }, title || ""),
     h("button", { class: "dialog-close", "aria-label": "关闭", onClick: () => close(), html: icon("x") }),
   );
   const body = h("div", { class: "dialog-body" });
@@ -211,7 +249,17 @@ function openOverlay({ mode = "dialog", width, title, render, onClose }) {
   layer.append(overlay);
 
   render?.(body, close, panel);
-  requestAnimationFrame(() => requestAnimationFrame(() => overlay.classList.add("open")));
+  requestAnimationFrame(() =>
+    requestAnimationFrame(() => {
+      if (closed) return;
+      overlay.classList.add("open");
+      const initialFocus =
+        body.querySelector("[autofocus]") ||
+        body.querySelector("input:not([disabled]), select:not([disabled]), textarea:not([disabled]), button:not([disabled])") ||
+        panel.querySelector("button:not([disabled])");
+      (initialFocus || panel).focus();
+    }),
+  );
   return { close, body, panel };
 }
 

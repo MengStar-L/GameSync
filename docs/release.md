@@ -23,6 +23,7 @@ The ZIP contains both runtime executables:
 ```text
 GameSync.exe
 gamesync-updater.exe
+THIRD_PARTY_NOTICES.md
 ```
 
 `gamesync-updater.exe` is bundled inside the ZIP because the application needs it during in-app updates, but users should only need to download the main ZIP.

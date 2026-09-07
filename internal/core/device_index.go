@@ -15,7 +15,7 @@ import (
 	"time"
 )
 
-const DeviceIndexVersion = 1
+const DeviceIndexVersion = 3
 
 const (
 	ScanStateClean   = "clean"
@@ -38,6 +38,8 @@ type DeviceGameIndex struct {
 	GeneratedAt           time.Time                  `json:"generatedAt,omitempty" ts_type:"string"`
 	ScanState             string                     `json:"scanState"`
 	DirtyPaths            []string                   `json:"dirtyPaths,omitempty"`
+	ChangeGeneration      uint64                     `json:"changeGeneration,omitempty"`
+	LastFullHashAt        time.Time                  `json:"lastFullHashAt,omitempty" ts_type:"string"`
 	Files                 map[string]DeviceIndexFile `json:"files,omitempty"`
 	Cover                 DeviceCoverIndex           `json:"cover,omitempty"`
 }
@@ -138,6 +140,7 @@ func (s *DeviceIndexStore) ConfigureGame(gameID string, savePath string, include
 	game.SyncConfigFingerprint = fingerprint
 	game.ScanState = ScanStateRebuild
 	game.DirtyPaths = nil
+	game.ChangeGeneration++
 	if pathChanged || savePath == "" {
 		game.Files = nil
 		game.GeneratedAt = time.Time{}
@@ -169,32 +172,25 @@ func (s *DeviceIndexStore) MarkDirty(gameID string, dirtyPaths ...string) error 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	current := s.index.Games[gameID]
-	if current.ScanState == ScanStateRebuild {
-		return nil
-	}
 	seen := make(map[string]bool, len(current.DirtyPaths)+len(normalized))
 	for _, value := range current.DirtyPaths {
 		seen[value] = true
 	}
-	changed := current.ScanState != ScanStateDirty
 	for _, value := range normalized {
-		if !seen[value] {
-			seen[value] = true
-			changed = true
-		}
-	}
-	if !changed {
-		return nil
+		seen[value] = true
 	}
 
 	next := cloneDeviceIndex(s.index)
 	game := next.Games[gameID]
-	game.ScanState = ScanStateDirty
-	game.DirtyPaths = make([]string, 0, len(seen))
-	for value := range seen {
-		game.DirtyPaths = append(game.DirtyPaths, value)
+	game.ChangeGeneration++
+	if game.ScanState != ScanStateRebuild {
+		game.ScanState = ScanStateDirty
+		game.DirtyPaths = make([]string, 0, len(seen))
+		for value := range seen {
+			game.DirtyPaths = append(game.DirtyPaths, value)
+		}
+		sort.Strings(game.DirtyPaths)
 	}
-	sort.Strings(game.DirtyPaths)
 	next.Games[gameID] = game
 	return s.persistLocked(next)
 }
@@ -206,14 +202,11 @@ func (s *DeviceIndexStore) MarkRebuild(gameID string) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	current := s.index.Games[gameID]
-	if current.ScanState == ScanStateRebuild && len(current.DirtyPaths) == 0 {
-		return nil
-	}
 	next := cloneDeviceIndex(s.index)
 	game := next.Games[gameID]
 	game.ScanState = ScanStateRebuild
 	game.DirtyPaths = nil
+	game.ChangeGeneration++
 	next.Games[gameID] = game
 	return s.persistLocked(next)
 }
@@ -240,7 +233,53 @@ func (s *DeviceIndexStore) UpdateRemoteManifestToken(gameID string, token string
 	return s.persistLocked(next)
 }
 
+type DeviceIndexCommitOptions struct {
+	FullHash bool
+}
+
 func (s *DeviceIndexStore) CommitGame(gameID string, remoteVersion int, remoteManifestHash string, manifest SyncManifest) (DeviceGameIndex, error) {
+	return s.commitGame(gameID, nil, nil, remoteVersion, remoteManifestHash, manifest, DeviceIndexCommitOptions{})
+}
+
+func (s *DeviceIndexStore) CommitGameSnapshot(
+	gameID string,
+	observedGeneration uint64,
+	observedDirty []string,
+	remoteVersion int,
+	remoteManifestHash string,
+	manifest SyncManifest,
+) (DeviceGameIndex, error) {
+	return s.CommitGameSnapshotWithOptions(
+		gameID, observedGeneration, observedDirty,
+		remoteVersion, remoteManifestHash, manifest,
+		DeviceIndexCommitOptions{},
+	)
+}
+
+func (s *DeviceIndexStore) CommitGameSnapshotWithOptions(
+	gameID string,
+	observedGeneration uint64,
+	observedDirty []string,
+	remoteVersion int,
+	remoteManifestHash string,
+	manifest SyncManifest,
+	options DeviceIndexCommitOptions,
+) (DeviceGameIndex, error) {
+	if _, err := normalizeDirtyPaths(observedDirty); err != nil {
+		return DeviceGameIndex{}, err
+	}
+	return s.commitGame(gameID, &observedGeneration, observedDirty, remoteVersion, remoteManifestHash, manifest, options)
+}
+
+func (s *DeviceIndexStore) commitGame(
+	gameID string,
+	observedGeneration *uint64,
+	_ []string,
+	remoteVersion int,
+	remoteManifestHash string,
+	manifest SyncManifest,
+	options DeviceIndexCommitOptions,
+) (DeviceGameIndex, error) {
 	gameID = strings.TrimSpace(gameID)
 	if gameID == "" {
 		return DeviceGameIndex{}, errors.New("device index game ID is empty")
@@ -289,12 +328,29 @@ func (s *DeviceIndexStore) CommitGame(gameID string, remoteVersion int, remoteMa
 	defer s.mu.Unlock()
 	next := cloneDeviceIndex(s.index)
 	game := next.Games[gameID]
+	if game.RemoteVersion != remoteVersion || game.RemoteManifestHash != remoteManifestHash {
+		game.RemoteManifestToken = ""
+	}
 	game.RemoteVersion = remoteVersion
 	game.RemoteManifestHash = remoteManifestHash
-	game.GeneratedAt = generatedAt
-	game.ScanState = ScanStateClean
-	game.DirtyPaths = nil
-	game.Files = files
+	generationMatches := observedGeneration == nil || game.ChangeGeneration == *observedGeneration
+	if generationMatches {
+		game.GeneratedAt = generatedAt
+		game.ScanState = ScanStateClean
+		game.DirtyPaths = nil
+		game.Files = files
+		if options.FullHash {
+			game.LastFullHashAt = time.Now().UTC()
+		}
+	} else {
+		if game.ScanState == ScanStateClean {
+			game.ScanState = ScanStateRebuild
+		}
+		if game.ScanState != ScanStateRebuild || game.Files != nil {
+			game.GeneratedAt = generatedAt
+			game.Files = files
+		}
+	}
 	next.Games[gameID] = game
 	if err := s.persistLocked(next); err != nil {
 		return DeviceGameIndex{}, err
@@ -321,6 +377,7 @@ func (s *DeviceIndexStore) UpdateCover(gameID string, cover DeviceCoverIndex) (D
 	game := next.Games[gameID]
 	if game.ScanState == "" {
 		game.ScanState = ScanStateRebuild
+		game.ChangeGeneration++
 	}
 	game.Cover = cover
 	next.Games[gameID] = game
@@ -421,6 +478,18 @@ func loadDeviceIndex(indexPath string, deviceID string) (DeviceIndex, error) {
 }
 
 func normalizeAndValidateDeviceIndex(index *DeviceIndex, deviceID string) error {
+	if index.Version == 1 || index.Version == 2 {
+		index.Version = DeviceIndexVersion
+		for gameID, game := range index.Games {
+			// Old tokens could describe a version that was never applied locally.
+			game.RemoteManifestToken = ""
+			game.LastFullHashAt = time.Time{}
+			if game.ChangeGeneration == 0 {
+				game.ChangeGeneration = 1
+			}
+			index.Games[gameID] = game
+		}
+	}
 	if index.Version != DeviceIndexVersion {
 		return fmt.Errorf("unsupported device index version: %d", index.Version)
 	}
@@ -441,6 +510,7 @@ func normalizeAndValidateDeviceIndex(index *DeviceIndex, deviceID string) error 
 		game.RemoteManifestHash = strings.TrimSpace(game.RemoteManifestHash)
 		game.RemoteManifestToken = strings.TrimSpace(game.RemoteManifestToken)
 		game.GeneratedAt = game.GeneratedAt.UTC()
+		game.LastFullHashAt = game.LastFullHashAt.UTC()
 		if game.RemoteVersion < 0 {
 			return fmt.Errorf("device index remote version is negative: %s", gameID)
 		}
@@ -450,6 +520,9 @@ func normalizeAndValidateDeviceIndex(index *DeviceIndex, deviceID string) error 
 			game.ScanState = ScanStateRebuild
 		default:
 			return fmt.Errorf("invalid device index scan state for %s: %s", gameID, game.ScanState)
+		}
+		if game.ChangeGeneration == 0 && game.ScanState != ScanStateClean {
+			game.ChangeGeneration = 1
 		}
 		dirtySet := make(map[string]bool, len(game.DirtyPaths))
 		for _, rawPath := range game.DirtyPaths {

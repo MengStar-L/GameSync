@@ -12,7 +12,10 @@ import (
 	wailsruntime "github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
-const maxManifestCASAttempts = 3
+const (
+	maxManifestCASAttempts   = 3
+	fullManifestHashInterval = 24 * time.Hour
+)
 
 type syncBatchOptions struct {
 	skipCatalogPull     bool
@@ -60,12 +63,15 @@ func (a *App) runSyncBatchLocked(requests []core.SyncRunRequest, options syncBat
 		Covers:  []core.SyncCoverResult{},
 		Saves:   []core.SyncGameResult{},
 	}
+	catalogPushAllowed := true
 
 	if !options.skipCatalogPull {
 		changed, pullErr := a.pullRemoteCatalog()
 		if pullErr != nil {
+			catalogPushAllowed = false
 			result.Catalog.Status = "failed"
 			result.Catalog.Message = pullErr.Error()
+			_ = a.store.MarkCatalogSyncFailed(pullErr.Error())
 		} else if changed {
 			a.emitStateUpdated()
 		}
@@ -89,11 +95,13 @@ func (a *App) runSyncBatchLocked(requests []core.SyncRunRequest, options syncBat
 		addSyncResourceStats(&result.Stats, stats)
 	}
 
-	if pushErr := a.syncRemoteCatalog(); pushErr != nil {
-		result.Catalog.Status = "failed"
-		result.Catalog.Message = pushErr.Error()
-	} else if result.Catalog.Status != "failed" {
-		result.Catalog.Message = "云端目录已同步"
+	if catalogPushAllowed {
+		if pushErr := a.syncRemoteCatalog(); pushErr != nil {
+			result.Catalog.Status = "failed"
+			result.Catalog.Message = pushErr.Error()
+		} else if result.Catalog.Status != "failed" {
+			result.Catalog.Message = "云端目录已同步"
+		}
 	}
 	result.Catalog.Revision = a.store.LastKnownCatalogRevision()
 
@@ -110,6 +118,9 @@ func (a *App) syncTargets(requests []core.SyncRunRequest) ([]core.SyncRunRequest
 	if requests == nil {
 		result := make([]core.SyncRunRequest, 0, len(state.Games))
 		for _, game := range state.Games {
+			if game.ManagementDisabled {
+				continue
+			}
 			result = append(result, core.SyncRunRequest{GameID: game.ID})
 		}
 		return result, nil
@@ -120,7 +131,11 @@ func (a *App) syncTargets(requests []core.SyncRunRequest) ([]core.SyncRunRequest
 		if request.GameID == "" {
 			return nil, errors.New(msgGameIDRequired)
 		}
-		if _, err := findGame(state, request.GameID); err != nil {
+		game, err := findGame(state, request.GameID)
+		if err != nil {
+			return nil, err
+		}
+		if err := requireManagedGame(game); err != nil {
 			return nil, err
 		}
 		result = append(result, request)
@@ -129,12 +144,19 @@ func (a *App) syncTargets(requests []core.SyncRunRequest) ([]core.SyncRunRequest
 }
 
 func (a *App) syncCoverForCoordinator(gameID string) (result core.SyncCoverResult) {
+	unlock := a.lockGameSync(gameID)
+	defer unlock()
 	state := a.store.Snapshot()
 	game, err := findGame(state, gameID)
 	if err != nil {
 		a.clearCoverRetry(gameID)
 		a.emitCoverSyncState(gameID, "skipped", err.Error())
 		return core.SyncCoverResult{GameID: gameID, Status: "skipped", Message: err.Error()}
+	}
+	if err := requireManagedGame(game); err != nil {
+		a.clearCoverRetry(gameID)
+		a.emitCoverSyncState(gameID, "skipped", err.Error())
+		return core.SyncCoverResult{GameID: gameID, GameName: game.Name, Status: "skipped", Message: err.Error()}
 	}
 	result = core.SyncCoverResult{GameID: game.ID, GameName: game.Name, Status: "skipped"}
 	if strings.TrimSpace(game.CoverPath) == "" && strings.TrimSpace(game.CoverSource) == "" &&
@@ -251,6 +273,11 @@ func (a *App) scheduleCoverRetry(gameID string) {
 }
 
 func (a *App) retryPendingCover(gameID string) {
+	game, err := findGame(a.store.Snapshot(), gameID)
+	if err != nil || requireManagedGame(game) != nil {
+		a.clearCoverRetry(gameID)
+		return
+	}
 	finish, err := a.beginRemoteOperation()
 	if err != nil {
 		a.emitCoverSyncState(gameID, "pending", err.Error())
@@ -295,6 +322,9 @@ func (a *App) syncPendingGameCovers() []core.SyncCoverResult {
 	state := a.store.Snapshot()
 	results := make([]core.SyncCoverResult, 0, len(state.Games))
 	for _, game := range state.Games {
+		if game.ManagementDisabled {
+			continue
+		}
 		results = append(results, a.syncCoverForCoordinator(game.ID))
 	}
 	return results
@@ -335,6 +365,9 @@ func (a *App) syncSaveForCoordinator(request core.SyncRunRequest, forceManualCon
 	game, findErr := findGame(state, request.GameID)
 	if findErr != nil {
 		return core.SyncGameResult{GameID: request.GameID, Status: "failed", Message: findErr.Error()}, core.SyncResourceStats{}
+	}
+	if err := requireManagedGame(game); err != nil {
+		return core.SyncGameResult{GameID: game.ID, GameName: game.Name, Status: "skipped", Message: err.Error()}, core.SyncResourceStats{}
 	}
 	startedAt := time.Now()
 	a.emitSyncProgress(game.ID, msgSyncPreparing)
@@ -383,23 +416,27 @@ func (a *App) syncSaveForCoordinator(request core.SyncRunRequest, forceManualCon
 		summary := failedSyncSummary(err)
 		return a.persistCoordinatorSyncResult(game, storageAccount.ID, game.Anchor, summary, startedAt), core.SyncResourceStats{}
 	}
-	buildResult, buildErr := core.BuildIncrementalManifest(
+	forceFullHash := fullManifestHashDue(indexedGame, time.Now())
+	buildResult, buildErr := core.BuildIncrementalManifestWithOptions(
 		game.SavePath, game.Sync.IncludePatterns, game.Sync.ExcludePatterns,
 		indexedGame.Files, indexedGame.ScanState, indexedGame.DirtyPaths,
+		core.IncrementalManifestOptions{ForceFullHash: forceFullHash},
 	)
 	if errors.Is(buildErr, core.ErrManifestRebuildRequired) {
 		_ = index.MarkRebuild(game.ID)
 		indexedGame, _ = index.Game(game.ID)
-		buildResult, buildErr = core.BuildIncrementalManifest(
+		forceFullHash = fullManifestHashDue(indexedGame, time.Now())
+		buildResult, buildErr = core.BuildIncrementalManifestWithOptions(
 			game.SavePath, game.Sync.IncludePatterns, game.Sync.ExcludePatterns,
 			indexedGame.Files, core.ScanStateRebuild, nil,
+			core.IncrementalManifestOptions{ForceFullHash: forceFullHash},
 		)
 	}
 	stats := core.SyncResourceStats{
 		StattedFiles: buildResult.Stats.StattedFiles,
 		HashedFiles:  buildResult.Stats.HashedFiles,
 	}
-	if indexedGame.ScanState == core.ScanStateRebuild {
+	if indexedGame.ScanState == core.ScanStateRebuild || forceFullHash {
 		stats.EnumeratedGames = 1
 	}
 	if buildErr != nil {
@@ -439,7 +476,11 @@ func (a *App) syncSaveForCoordinator(request core.SyncRunRequest, forceManualCon
 		anchor = game.Anchor
 		summary = failedSyncSummary(err)
 	} else if summary.Status == "success" {
-		if _, commitErr := index.CommitGame(game.ID, anchor.LastRemoteVersion, anchor.LastManifest.Hash, anchor.LastManifest); commitErr != nil {
+		if _, commitErr := index.CommitGameSnapshotWithOptions(
+			game.ID, indexedGame.ChangeGeneration, indexedGame.DirtyPaths,
+			anchor.LastRemoteVersion, anchor.LastManifest.Hash, core.FilterSyncManifest(anchor.LastManifest, game.Sync),
+			core.DeviceIndexCommitOptions{FullHash: forceFullHash},
+		); commitErr != nil {
 			_ = index.MarkRebuild(game.ID)
 			summary = failedSyncSummary(commitErr)
 		}
@@ -447,6 +488,11 @@ func (a *App) syncSaveForCoordinator(request core.SyncRunRequest, forceManualCon
 	stats.UploadedObjects += summary.Uploaded
 	stats.DownloadedObjects += summary.Downloaded
 	return a.persistCoordinatorSyncResult(game, storageAccount.ID, anchor, summary, startedAt), stats
+}
+
+func fullManifestHashDue(indexed core.DeviceGameIndex, now time.Time) bool {
+	last := indexed.LastFullHashAt
+	return last.IsZero() || last.After(now) || !now.Before(last.Add(fullManifestHashInterval))
 }
 
 func failedSyncSummary(err error) core.SyncSummary {
@@ -458,6 +504,9 @@ func failedSyncSummary(err error) core.SyncSummary {
 }
 
 func (a *App) persistCoordinatorSyncResult(game core.Game, accountID string, anchor core.SyncAnchor, summary core.SyncSummary, startedAt time.Time) core.SyncGameResult {
+	if latest, err := findGame(a.store.Snapshot(), game.ID); err != nil || requireManagedGame(latest) != nil {
+		return core.SyncGameResult{GameID: game.ID, GameName: game.Name, Status: "skipped", Message: msgGameManagementDisabled}
+	}
 	if summary.SyncedAt.IsZero() {
 		summary.SyncedAt = time.Now()
 	}
@@ -543,15 +592,27 @@ func (a *App) refreshAllSyncTracking(markOfflineChanges bool) error {
 	if a.store == nil {
 		return nil
 	}
+	var refreshErrors []error
 	for _, game := range a.store.Snapshot().Games {
 		if err := a.refreshGameSyncTracking(game, markOfflineChanges); err != nil {
-			return err
+			refreshErr := fmt.Errorf("refresh save tracking for game %s: %w", game.ID, err)
+			index, indexErr := a.ensureDeviceIndex()
+			if indexErr != nil {
+				refreshErr = errors.Join(refreshErr, fmt.Errorf("mark game %s for rebuild: %w", game.ID, indexErr))
+			} else if rebuildErr := index.MarkRebuild(game.ID); rebuildErr != nil {
+				refreshErr = errors.Join(refreshErr, fmt.Errorf("mark game %s for rebuild: %w", game.ID, rebuildErr))
+			}
+			refreshErrors = append(refreshErrors, refreshErr)
 		}
 	}
-	return nil
+	return errors.Join(refreshErrors...)
 }
 
 func (a *App) refreshGameSyncTracking(game core.Game, markOfflineChanges bool) error {
+	if game.ManagementDisabled {
+		a.removeGameSyncTracking(game.ID)
+		return nil
+	}
 	index, err := a.ensureDeviceIndex()
 	if err != nil {
 		return err

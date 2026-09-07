@@ -79,7 +79,7 @@ func InspectLaunchSync(ctx context.Context, game Game, gateway *StorageGateway) 
 		}, nil
 	}
 
-	_, uploads, downloads, conflicts := mergeManifests(game.Anchor.LastManifest, localManifest, remoteRecord.Manifest, "")
+	_, uploads, downloads, conflicts := mergeGameManifests(game, localManifest, remoteRecord.Manifest, "")
 	inspection := LaunchSyncInspection{
 		Uploads:   len(uploads),
 		Downloads: len(downloads),
@@ -173,6 +173,7 @@ func (e *Engine) SyncGameWithPreparedManifest(ctx context.Context, device Device
 		progress = func(string) {}
 	}
 
+	localManifest = FilterSyncManifest(localManifest, game.Sync)
 	if remoteRecord.Version == 0 && len(remoteRecord.Manifest.Files) == 0 {
 		if len(localManifest.Files) == 0 {
 			summary := SyncSummary{
@@ -181,7 +182,7 @@ func (e *Engine) SyncGameWithPreparedManifest(ctx context.Context, device Device
 				SyncedAt: time.Now(),
 			}
 			anchor := SyncAnchor{LastManifest: localManifest, StorageAccountID: game.StorageAccountID}
-			anchor.PendingRemoteCleanups = game.Anchor.PendingRemoteCleanups
+			anchor.PendingRemoteCleanups = e.cleanupRemoteObjects(ctx, gateway.Objects, game.ID, localManifest, nil, game.Anchor.PendingRemoteCleanups)
 			return summary, anchor, nil
 		}
 
@@ -211,16 +212,14 @@ func (e *Engine) SyncGameWithPreparedManifest(ctx context.Context, device Device
 			SyncedAt: time.Now(),
 		}
 		anchor := SyncAnchor{LastRemoteVersion: nextVersion, LastManifest: localManifest, StorageAccountID: game.StorageAccountID}
-		anchor.PendingRemoteCleanups = game.Anchor.PendingRemoteCleanups
 		return summary, anchor, nil
 	}
 
-	baseManifest := game.Anchor.LastManifest
-	mergedManifest, uploads, downloads, conflicts := mergeManifests(baseManifest, localManifest, remoteRecord.Manifest, conflictChoice)
+	mergedManifest, uploads, downloads, conflicts := mergeGameManifests(game, localManifest, remoteRecord.Manifest, conflictChoice)
 	storageChanged := strings.TrimSpace(game.Anchor.StorageAccountID) != "" &&
 		strings.TrimSpace(game.Anchor.StorageAccountID) != strings.TrimSpace(game.StorageAccountID)
 	if storageChanged {
-		uploads = forceUploadManifestFiles(uploads, mergedManifest)
+		uploads = forceUploadManifestFiles(uploads, FilterSyncManifest(mergedManifest, game.Sync))
 	}
 	if len(conflicts) > 0 && strings.TrimSpace(conflictChoice) == "" {
 		return SyncSummary{
@@ -240,7 +239,7 @@ func (e *Engine) SyncGameWithPreparedManifest(ctx context.Context, device Device
 		if remoteRecord.Version == 0 {
 			anchor.LastManifest = localManifest
 		}
-		anchor.PendingRemoteCleanups = game.Anchor.PendingRemoteCleanups
+		anchor.PendingRemoteCleanups = e.cleanupRemoteObjects(ctx, gateway.Objects, game.ID, anchor.LastManifest, nil, game.Anchor.PendingRemoteCleanups)
 		return SyncSummary{
 			Status:   "success",
 			Message:  "本地与云端已是最新状态。",
@@ -248,7 +247,7 @@ func (e *Engine) SyncGameWithPreparedManifest(ctx context.Context, device Device
 		}, anchor, nil
 	}
 
-	// 下载先落盘但延迟提交（M8）：回滚句柄持有到 D1 CAS 成功后才 commit，
+	// 下载先落盘但延迟提交（M8）：回滚句柄持有到远端 manifest CAS 成功后才 commit，
 	// 中途任何失败都把本地存档还原到同步前状态，重试时不会产生虚假冲突
 	var downloadRollback *localDownloadRollback
 	if len(downloads) > 0 {
@@ -263,11 +262,19 @@ func (e *Engine) SyncGameWithPreparedManifest(ctx context.Context, device Device
 	if len(uploads) > 0 {
 		progress("正在上传本地变更到云端...")
 		if err := e.applyUploads(ctx, gateway.Objects, game, uploads); err != nil {
-			if downloadRollback != nil {
-				_ = downloadRollback.rollback()
-			}
-			return SyncSummary{}, game.Anchor, err
+			return SyncSummary{}, game.Anchor, rollbackDownloadChanges(downloadRollback, err)
 		}
+	}
+	if len(uploads) == 0 && len(downloads) > 0 {
+		progress("正在确认云端版本未发生变化...")
+		latestRemote, err := gateway.Catalog.LoadRemoteManifest(ctx, game.ID)
+		if err != nil {
+			return SyncSummary{}, game.Anchor, rollbackDownloadChanges(downloadRollback, err)
+		}
+		if !sameRemoteManifestSnapshot(remoteRecord, latestRemote) {
+			return SyncSummary{}, game.Anchor, rollbackDownloadChanges(downloadRollback, ErrRemoteManifestChanged)
+		}
+		remoteRecord = latestRemote
 	}
 
 	anchor := SyncAnchor{}
@@ -282,10 +289,7 @@ func (e *Engine) SyncGameWithPreparedManifest(ctx context.Context, device Device
 		}
 		progress("正在写入新的云端版本索引...")
 		if err := gateway.Catalog.SaveRemoteManifestIfVersion(ctx, record, remoteRecord.Version); err != nil {
-			if downloadRollback != nil {
-				_ = downloadRollback.rollback()
-			}
-			return SyncSummary{}, game.Anchor, err
+			return SyncSummary{}, game.Anchor, rollbackDownloadChanges(downloadRollback, err)
 		}
 		anchor.PendingRemoteCleanups = e.cleanupRemoteObjects(ctx, gateway.Objects, game.ID, mergedManifest, uploads, game.Anchor.PendingRemoteCleanups)
 		anchor.LastRemoteVersion = mergedManifest.Version
@@ -295,11 +299,13 @@ func (e *Engine) SyncGameWithPreparedManifest(ctx context.Context, device Device
 		anchor.LastRemoteVersion = remoteRecord.Version
 		anchor.LastManifest = remoteRecord.Manifest
 		anchor.StorageAccountID = game.StorageAccountID
-		// 仅下载的同步同样推进延迟清理（处理已到期的登记项）
+		// Discard legacy cleanup intents without deleting shared objects.
 		anchor.PendingRemoteCleanups = e.cleanupRemoteObjects(ctx, gateway.Objects, game.ID, remoteRecord.Manifest, nil, game.Anchor.PendingRemoteCleanups)
 	}
 	if downloadRollback != nil {
-		downloadRollback.commit()
+		if err := downloadRollback.commit(); err != nil {
+			return SyncSummary{}, game.Anchor, err
+		}
 	}
 
 	summary := SyncSummary{
@@ -315,6 +321,9 @@ func (e *Engine) SyncGameWithPreparedManifest(ctx context.Context, device Device
 func BuildLocalManifest(root string, includePatterns []string, excludePatterns []string) (SyncManifest, error) {
 	if root == "" {
 		return SyncManifest{}, errors.New("存档目录为空")
+	}
+	if _, err := RecoverInterruptedSaveChanges(root); err != nil {
+		return SyncManifest{}, fmt.Errorf("recover interrupted save changes: %w", err)
 	}
 
 	info, err := os.Stat(root)
@@ -376,7 +385,7 @@ func BuildLocalManifest(root string, includePatterns []string, excludePatterns [
 	return manifest, nil
 }
 
-func (e *Engine) applyUploads(ctx context.Context, r2 ObjectStore, game Game, uploads []ManifestDiff) error {
+func (e *Engine) applyUploads(ctx context.Context, objects ObjectStore, game Game, uploads []ManifestDiff) error {
 	for _, diff := range uploads {
 		if diff.Action != "upload" || diff.Local == nil {
 			continue
@@ -389,7 +398,7 @@ func (e *Engine) applyUploads(ctx context.Context, r2 ObjectStore, game Game, up
 		if err != nil {
 			return err
 		}
-		if err := r2.PutObjectFromFile(ctx, objectKey(game.ID, diff.Local.SHA256), snapshotPath); err != nil {
+		if err := objects.PutObjectFromFile(ctx, objectKey(game.ID, diff.Local.SHA256), snapshotPath); err != nil {
 			_ = os.Remove(snapshotPath)
 			return err
 		}
@@ -464,82 +473,87 @@ func verifyManifestFileMetadata(path string, expected *ManifestFile) error {
 }
 
 // applyDownloads 把云端变更落盘但不提交：成功时返回未提交的回滚句柄，由调用方在
-// D1 CAS 成功后 commit（M8）；自身失败时先回滚再返回错误，句柄为 nil。
-func (e *Engine) applyDownloads(ctx context.Context, r2 syncObjectDownloader, game Game, downloads []ManifestDiff) (*localDownloadRollback, error) {
-	rollback := newLocalDownloadRollback()
+// 远端 manifest CAS 成功后 commit（M8）；自身失败时先回滚再返回错误，句柄为 nil。
+func (e *Engine) applyDownloads(ctx context.Context, objects syncObjectDownloader, game Game, downloads []ManifestDiff) (*localDownloadRollback, error) {
+	rollback, err := newLocalDownloadRollback(game.SavePath)
+	if err != nil {
+		return nil, err
+	}
 
 	for _, diff := range downloads {
 		targetPath, err := safeSaveFilePath(game.SavePath, diff.Path)
 		if err != nil {
-			_ = rollback.rollback()
-			return nil, err
+			return nil, rollbackDownloadChanges(rollback, err)
 		}
 		switch diff.Action {
 		case "download":
 			if diff.Remote == nil {
 				continue
 			}
-			if err := rollback.stage(targetPath); err != nil {
-				_ = rollback.rollback()
-				return nil, err
+			tempPath, err := downloadObjectToTemporaryFile(ctx, objects, objectKey(game.ID, diff.Remote.SHA256), targetPath, diff.Remote)
+			if err != nil {
+				return nil, rollbackDownloadChanges(rollback, err)
 			}
-			if err := downloadObjectToVerifiedFile(ctx, r2, objectKey(game.ID, diff.Remote.SHA256), targetPath, diff.Remote); err != nil {
-				_ = rollback.rollback()
-				return nil, err
+			if err := rollback.stage(targetPath, diff.Local); err != nil {
+				_ = os.Remove(tempPath)
+				return nil, rollbackDownloadChanges(rollback, err)
 			}
+			if err := rollback.prepareApply(targetPath, diff.Remote); err != nil {
+				_ = os.Remove(tempPath)
+				return nil, rollbackDownloadChanges(rollback, err)
+			}
+			if err := installDownloadedFileNoReplace(tempPath, targetPath, diff.Remote); err != nil {
+				_ = os.Remove(tempPath)
+				return nil, rollbackDownloadChanges(rollback, err)
+			}
+			_ = os.Remove(tempPath)
 		case "delete_local":
-			if err := rollback.stage(targetPath); err != nil {
-				_ = rollback.rollback()
-				return nil, err
+			if err := rollback.stage(targetPath, diff.Local); err != nil {
+				return nil, rollbackDownloadChanges(rollback, err)
+			}
+			if err := rollback.prepareApply(targetPath, nil); err != nil {
+				return nil, rollbackDownloadChanges(rollback, err)
 			}
 		}
 	}
 	return rollback, nil
 }
 
-// remoteObjectCleanupGrace 被替换对象的删除宽限期：给其他设备进行中的下载留时间
-const remoteObjectCleanupGrace = 10 * time.Minute
+func rollbackDownloadChanges(rollback *localDownloadRollback, cause error) error {
+	if rollback == nil {
+		return cause
+	}
+	if err := rollback.rollback(); err != nil {
+		return errors.Join(cause, fmt.Errorf("rollback downloaded save changes: %w", err))
+	}
+	return cause
+}
 
-// cleanupRemoteObjects 延迟清理被替换的 R2 对象：新替换的先登记不删；
-// 已登记且超过宽限期的才真正删除；期间又被清单重新引用的直接放弃清理。
-// 返回更新后的登记列表，由调用方存入 anchor 持久化。
-func (e *Engine) cleanupRemoteObjects(ctx context.Context, r2 ObjectStore, gameID string, manifest SyncManifest, diffs []ManifestDiff, pending []PendingRemoteCleanup) []PendingRemoteCleanup {
-	referenced := make(map[string]bool, len(manifest.Files))
-	for _, file := range manifest.Files {
-		if strings.TrimSpace(file.SHA256) != "" {
-			referenced[file.SHA256] = true
-		}
+// Legacy cleanup queues must not schedule uncoordinated object deletion.
+func HasDueRemoteCleanups(_ []PendingRemoteCleanup, _ time.Time) bool {
+	return false
+}
+
+// A content hash can be referenced again by another device at any time.
+// Retain objects until a coordinated collection protocol exists; a grace
+// period or another manifest read cannot make an independent DELETE safe.
+func (e *Engine) cleanupRemoteObjects(_ context.Context, _ ObjectStore, _ string, _ SyncManifest, _ []ManifestDiff, _ []PendingRemoteCleanup) []PendingRemoteCleanup {
+	return nil
+}
+
+func sameRemoteManifestSnapshot(expected RemoteManifestRecord, actual RemoteManifestRecord) bool {
+	if expected.Version != actual.Version {
+		return false
 	}
-	now := time.Now()
-	seen := make(map[string]bool)
-	next := make([]PendingRemoteCleanup, 0, len(pending)+len(diffs))
-	for _, entry := range pending {
-		sha := strings.TrimSpace(entry.SHA256)
-		if sha == "" || referenced[sha] || seen[sha] {
-			continue
-		}
-		if r2 != nil && now.Sub(entry.ReplacedAt) > remoteObjectCleanupGrace {
-			_ = r2.DeleteObject(ctx, objectKey(gameID, sha))
-			continue
-		}
-		seen[sha] = true
-		next = append(next, entry)
+	expectedHash := strings.TrimSpace(expected.Manifest.Hash)
+	if expectedHash == "" {
+		expectedHash = hashManifestFiles(expected.Manifest.Files)
 	}
-	for _, diff := range diffs {
-		if diff.Remote == nil {
-			continue
-		}
-		sha := strings.TrimSpace(diff.Remote.SHA256)
-		if sha == "" || referenced[sha] || seen[sha] {
-			continue
-		}
-		seen[sha] = true
-		next = append(next, PendingRemoteCleanup{SHA256: sha, ReplacedAt: now})
+	actualHash := strings.TrimSpace(actual.Manifest.Hash)
+	if actualHash == "" {
+		actualHash = hashManifestFiles(actual.Manifest.Files)
 	}
-	if len(next) == 0 {
-		return nil
-	}
-	return next
+	return strings.EqualFold(expectedHash, actualHash)
 }
 
 func safeSaveFilePath(root string, relPath string) (string, error) {
@@ -573,150 +587,120 @@ func safeSaveFilePath(root string, relPath string) (string, error) {
 	return targetAbs, nil
 }
 
-type localDownloadRollback struct {
-	entries []localDownloadRollbackEntry
-	staged  map[string]string
-}
+func verifyLocalFileSnapshot(path string, expected *ManifestFile) error {
+	if expected == nil {
+		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+			return nil
+		} else if err != nil {
+			return err
+		}
+		return fmt.Errorf("%w: %s", ErrLocalFileChanged, path)
+	}
 
-type localDownloadRollbackEntry struct {
-	targetPath string
-	backupPath string
-}
-
-func newLocalDownloadRollback() *localDownloadRollback {
-	return &localDownloadRollback{
-		staged: map[string]string{},
-	}
-}
-
-func (r *localDownloadRollback) stage(targetPath string) error {
-	if r == nil {
-		return nil
-	}
-	targetPath = strings.TrimSpace(targetPath)
-	if targetPath == "" {
-		return errors.New("rollback target path is empty")
-	}
-	if _, exists := r.staged[targetPath]; exists {
-		return nil
-	}
-	info, err := os.Stat(targetPath)
+	file, err := os.Open(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			r.staged[targetPath] = ""
-			r.entries = append(r.entries, localDownloadRollbackEntry{
-				targetPath: targetPath,
-			})
-			return nil
+			return fmt.Errorf("%w: %s", ErrLocalFileChanged, expected.Path)
 		}
 		return err
 	}
-	if info.IsDir() {
-		return fmt.Errorf("sync target is a directory: %s", targetPath)
-	}
-	tempFile, err := os.CreateTemp(filepath.Dir(targetPath), ".gamesync-rollback-*")
+	defer file.Close()
+	before, err := file.Stat()
 	if err != nil {
-		return fmt.Errorf("create rollback file: %w", err)
+		return err
 	}
-	backupPath := tempFile.Name()
-	if err := tempFile.Close(); err != nil {
-		_ = os.Remove(backupPath)
-		return fmt.Errorf("close rollback file: %w", err)
+	if !before.Mode().IsRegular() || before.Size() != expected.Size ||
+		(!expected.ModifiedAt.IsZero() && !before.ModTime().UTC().Equal(expected.ModifiedAt.UTC())) {
+		return fmt.Errorf("%w: %s", ErrLocalFileChanged, expected.Path)
 	}
-	_ = os.Remove(backupPath)
-	if err := os.Rename(targetPath, backupPath); err != nil {
-		_ = os.Remove(backupPath)
-		return fmt.Errorf("stage rollback file: %w", err)
+	hasher := sha256.New()
+	written, err := io.Copy(hasher, file)
+	if err != nil {
+		return err
 	}
-	r.staged[targetPath] = backupPath
-	r.entries = append(r.entries, localDownloadRollbackEntry{
-		targetPath: targetPath,
-		backupPath: backupPath,
-	})
-	return nil
-}
-
-func (r *localDownloadRollback) commit() {
-	if r == nil {
-		return
+	after, err := file.Stat()
+	if err != nil {
+		return err
 	}
-	for _, entry := range r.entries {
-		if entry.backupPath != "" {
-			_ = os.Remove(entry.backupPath)
-		}
-	}
-}
-
-func (r *localDownloadRollback) rollback() error {
-	if r == nil {
-		return nil
-	}
-	var failures []string
-	for index := len(r.entries) - 1; index >= 0; index-- {
-		entry := r.entries[index]
-		if err := os.Remove(entry.targetPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-			failures = append(failures, err.Error())
-			continue
-		}
-		if entry.backupPath == "" {
-			continue
-		}
-		if err := os.MkdirAll(filepath.Dir(entry.targetPath), 0o755); err != nil {
-			failures = append(failures, err.Error())
-			continue
-		}
-		if err := os.Rename(entry.backupPath, entry.targetPath); err != nil {
-			failures = append(failures, err.Error())
-		}
-	}
-	if len(failures) > 0 {
-		return errors.New(strings.Join(failures, "; "))
+	if written != expected.Size || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) ||
+		!strings.EqualFold(hex.EncodeToString(hasher.Sum(nil)), expected.SHA256) {
+		return fmt.Errorf("%w: %s", ErrLocalFileChanged, expected.Path)
 	}
 	return nil
 }
 
-func downloadObjectToVerifiedFile(ctx context.Context, r2 syncObjectDownloader, key string, targetPath string, remote *ManifestFile) error {
+func downloadObjectToTemporaryFile(ctx context.Context, objects syncObjectDownloader, key string, targetPath string, remote *ManifestFile) (string, error) {
 	if remote == nil {
-		return nil
+		return "", nil
 	}
 	if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
-		return fmt.Errorf("create destination dir: %w", err)
+		return "", fmt.Errorf("create destination dir: %w", err)
 	}
 	tempFile, err := os.CreateTemp(filepath.Dir(targetPath), ".gamesync-download-*")
 	if err != nil {
-		return fmt.Errorf("create temporary download file: %w", err)
+		return "", fmt.Errorf("create temporary download file: %w", err)
 	}
 	tempPath := tempFile.Name()
-	_ = tempFile.Close()
-	defer func() {
+	if err := tempFile.Close(); err != nil {
 		_ = os.Remove(tempPath)
+		return "", fmt.Errorf("close temporary download file: %w", err)
+	}
+	removeTemp := true
+	defer func() {
+		if removeTemp {
+			_ = os.Remove(tempPath)
+		}
 	}()
 
-	if err := r2.DownloadObjectToFile(ctx, key, tempPath); err != nil {
-		return err
+	if err := objects.DownloadObjectToFile(ctx, key, tempPath); err != nil {
+		return "", err
+	}
+	downloaded, err := os.OpenFile(tempPath, os.O_RDWR, 0)
+	if err != nil {
+		return "", err
+	}
+	syncErr := downloaded.Sync()
+	closeErr := downloaded.Close()
+	if err := errors.Join(syncErr, closeErr); err != nil {
+		return "", fmt.Errorf("flush downloaded save: %w", err)
 	}
 	downloadedHash, err := sha256File(tempPath)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if !strings.EqualFold(downloadedHash, remote.SHA256) {
-		return fmt.Errorf("downloaded object hash mismatch for %s", remote.Path)
+		return "", fmt.Errorf("downloaded object hash mismatch for %s", remote.Path)
 	}
 	info, err := os.Stat(tempPath)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if info.Size() != remote.Size {
-		return fmt.Errorf("downloaded object size mismatch for %s", remote.Path)
+		return "", fmt.Errorf("downloaded object size mismatch for %s", remote.Path)
 	}
 	if !remote.ModifiedAt.IsZero() {
-		_ = os.Chtimes(tempPath, remote.ModifiedAt, remote.ModifiedAt)
+		if err := os.Chtimes(tempPath, remote.ModifiedAt, remote.ModifiedAt); err != nil {
+			return "", fmt.Errorf("set downloaded file timestamp: %w", err)
+		}
 	}
-	if err := os.Remove(targetPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+	removeTemp = false
+	return tempPath, nil
+}
+
+func installDownloadedFileNoReplace(tempPath string, targetPath string, expected *ManifestFile) error {
+	if err := os.Link(tempPath, targetPath); err == nil {
+		return nil
+	} else if _, statErr := os.Stat(targetPath); statErr == nil {
+		return fmt.Errorf("%w: %s", ErrLocalFileChanged, expected.Path)
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return statErr
 	}
-	if err := os.Rename(tempPath, targetPath); err != nil {
-		return fmt.Errorf("replace destination file: %w", err)
+
+	if err := moveDownloadedFileNoReplace(tempPath, targetPath); err != nil {
+		if _, statErr := os.Stat(targetPath); statErr == nil {
+			return fmt.Errorf("%w: %s", ErrLocalFileChanged, expected.Path)
+		}
+		return fmt.Errorf("install downloaded save atomically: %w", err)
 	}
 	return nil
 }
@@ -793,6 +777,48 @@ func mergeManifests(base SyncManifest, local SyncManifest, remote SyncManifest, 
 	manifest.Hash = hashManifestFiles(manifest.Files)
 
 	return manifest, uploads, downloads, conflicts
+}
+
+func rebaseSyncAnchorForRules(game *Game, previous Game) {
+	if SyncConfigFingerprint(game.Sync.IncludePatterns, game.Sync.ExcludePatterns) !=
+		SyncConfigFingerprint(previous.Sync.IncludePatterns, previous.Sync.ExcludePatterns) {
+		// Newly included remote files were never present locally. Their absence
+		// must not be interpreted as a deletion against the full remote anchor.
+		game.Anchor.LastManifest = FilterSyncManifest(previous.Anchor.LastManifest, previous.Sync)
+		game.LastSync = nil
+	}
+}
+
+// FilterSyncManifest limits the local index and merge inputs to the current rules.
+func FilterSyncManifest(manifest SyncManifest, config SyncConfig) SyncManifest {
+	filtered := manifest
+	filtered.Files = make([]ManifestFile, 0, len(manifest.Files))
+	filtered.TotalBytes = 0
+	for _, file := range manifest.Files {
+		if shouldTrackFile(file.Path, config.IncludePatterns, config.ExcludePatterns) {
+			filtered.Files = append(filtered.Files, file)
+			filtered.TotalBytes += file.Size
+		}
+	}
+	filtered.Hash = hashManifestFiles(filtered.Files)
+	return filtered
+}
+
+func mergeGameManifests(game Game, local, remote SyncManifest, choice string) (SyncManifest, []ManifestDiff, []ManifestDiff, []ManifestDiff) {
+	merged, uploads, downloads, conflicts := mergeManifests(
+		FilterSyncManifest(game.Anchor.LastManifest, game.Sync),
+		FilterSyncManifest(local, game.Sync), FilterSyncManifest(remote, game.Sync), choice,
+	)
+	// Files outside this device's scope stay in the remote catalog unchanged.
+	for _, file := range remote.Files {
+		if !shouldTrackFile(file.Path, game.Sync.IncludePatterns, game.Sync.ExcludePatterns) {
+			merged.Files = append(merged.Files, file)
+			merged.TotalBytes += file.Size
+		}
+	}
+	sort.Slice(merged.Files, func(i, j int) bool { return merged.Files[i].Path < merged.Files[j].Path })
+	merged.Hash = hashManifestFiles(merged.Files)
+	return merged, uploads, downloads, conflicts
 }
 
 func manifestMap(manifest SyncManifest) map[string]*ManifestFile {
@@ -876,6 +902,9 @@ func forceUploadManifestFiles(existing []ManifestDiff, manifest SyncManifest) []
 
 func shouldTrackFile(relPath string, includePatterns []string, excludePatterns []string) bool {
 	relPath = filepath.ToSlash(relPath)
+	if isInternalSyncPath(relPath) {
+		return false
+	}
 	included := len(includePatterns) == 0
 	for _, pattern := range includePatterns {
 		if globMatch(relPath, pattern) {

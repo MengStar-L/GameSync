@@ -9,32 +9,36 @@ import (
 	"gamesync/internal/core"
 )
 
-func TestWritableObjectAccountsSupportsWebdavAndPrefersPrimary(t *testing.T) {
-	state := core.AppState{Accounts: []core.CloudflareAccount{
+func TestWritableObjectAccountsUsesOnlyEnabledWebdavConnectionsAndPrefersPrimary(t *testing.T) {
+	state := core.AppState{Accounts: []core.StorageAccount{
 		{
-			ID: "cf", Provider: core.ProviderCloudflare, Enabled: true,
-			AccountID: "account", R2Bucket: "bucket", R2AccessKeyID: "key", R2SecretAccessKey: "secret",
+			ID: "secondary", Enabled: true,
+			WebdavURL: "https://secondary.example.test", WebdavUsername: "user", WebdavPassword: "secret",
 		},
 		{
-			ID: "dav", Provider: core.ProviderWebdav, Enabled: true, IsPrimary: true,
-			WebdavURL: "https://dav.example.test", WebdavUsername: "user", WebdavPassword: "secret",
+			ID: "primary", Enabled: true, IsPrimary: true,
+			WebdavURL: "https://primary.example.test", WebdavUsername: "user", WebdavPassword: "secret",
 		},
-		{ID: "incomplete", Provider: core.ProviderWebdav, Enabled: true, WebdavURL: "https://dav.example.test"},
+		{ID: "incomplete", Enabled: true, WebdavURL: "https://incomplete.example.test"},
 	}}
 
 	accounts := writableObjectAccounts(state)
-	if len(accounts) != 2 || accounts[0].ID != "dav" || accounts[1].ID != "cf" {
+	if len(accounts) != 2 || accounts[0].ID != "primary" || accounts[1].ID != "secondary" {
 		t.Fatalf("writable accounts = %+v", accounts)
 	}
 }
 
 func TestReferencedBackupAccountsIncludesDisabledHistoricalAccount(t *testing.T) {
-	disabled := core.CloudflareAccount{
-		ID: "old-dav", Provider: core.ProviderWebdav, Enabled: false,
+	deletedAt := time.Now().UTC()
+	disabled := core.StorageAccount{
+		ID: "old-dav", Enabled: false,
 		WebdavURL: "https://old.example.test", WebdavUsername: "user", WebdavPassword: "secret",
 	}
-	state := core.AppState{Accounts: []core.CloudflareAccount{disabled}}
-	game := core.Game{BackupRegistry: []core.BackupRecord{{Filename: "backup.zip", AccountID: disabled.ID}}}
+	state := core.AppState{Accounts: []core.StorageAccount{disabled}}
+	game := core.Game{BackupRegistry: []core.BackupRecord{{
+		Filename: "backup.zip", AccountID: disabled.ID, DeletedAt: &deletedAt,
+		Status: core.BackupStatusPendingDelete, PendingDelete: true,
+	}}}
 
 	if accounts := writableObjectAccounts(state); len(accounts) != 0 {
 		t.Fatalf("disabled account was writable: %+v", accounts)
@@ -42,6 +46,47 @@ func TestReferencedBackupAccountsIncludesDisabledHistoricalAccount(t *testing.T)
 	accounts := referencedBackupAccounts(state, game)
 	if len(accounts) != 1 || accounts[0].ID != disabled.ID {
 		t.Fatalf("historical read accounts = %+v", accounts)
+	}
+}
+
+func TestOrderedBackupAccountsFailsClosedForExplicitRoutes(t *testing.T) {
+	available := core.StorageAccount{
+		ID: "available", Enabled: true, IsPrimary: true,
+		WebdavURL: "https://available.example.test", WebdavUsername: "user", WebdavPassword: "secret",
+	}
+	disabled := core.StorageAccount{
+		ID: "disabled", Enabled: false,
+		WebdavURL: "https://disabled.example.test", WebdavUsername: "user", WebdavPassword: "secret",
+	}
+	state := core.AppState{Accounts: []core.StorageAccount{available, disabled}}
+	tests := []struct {
+		name       string
+		game       core.Game
+		backupType string
+		want       string
+	}{
+		{name: "manual exact", game: core.Game{BackupStorageAccountID: available.ID}, backupType: "manual", want: available.ID},
+		{name: "manual disabled", game: core.Game{BackupStorageAccountID: disabled.ID}, backupType: "manual"},
+		{name: "manual missing", game: core.Game{BackupStorageAccountID: "missing"}, backupType: "manual"},
+		{name: "auto exact", game: core.Game{AutoBackupAccountID: available.ID}, backupType: "auto", want: available.ID},
+		{name: "auto disabled", game: core.Game{AutoBackupAccountID: disabled.ID, StorageAccountID: available.ID}, backupType: "auto"},
+		{name: "auto missing", game: core.Game{AutoBackupAccountID: "missing", StorageAccountID: available.ID}, backupType: "auto"},
+		{name: "legacy storage disabled", game: core.Game{StorageAccountID: disabled.ID}, backupType: "manual"},
+		{name: "unrouted legacy", game: core.Game{}, backupType: "manual", want: available.ID},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			accounts := orderedBackupAccounts(state, test.game, test.backupType)
+			if test.want == "" {
+				if len(accounts) != 0 {
+					t.Fatalf("explicit route fell back to %+v", accounts)
+				}
+				return
+			}
+			if len(accounts) != 1 || accounts[0].ID != test.want {
+				t.Fatalf("selected accounts = %+v, want %s", accounts, test.want)
+			}
+		})
 	}
 }
 
@@ -83,15 +128,22 @@ func TestCleanupOlderAutoBackupsOnlyTouchesCurrentDevice(t *testing.T) {
 		}
 	}
 
-	cleanupOlderAutoBackupArtifacts(&game, newA, dataDir)
-	if len(game.BackupRegistry) != 2 {
+	queued := cleanupOlderAutoBackupArtifacts(&game, newA, dataDir)
+	if len(game.BackupRegistry) != 3 {
 		t.Fatalf("registry after cleanup = %+v", game.BackupRegistry)
+	}
+	if len(queued) != 1 || queued[0] != core.BackupRecordID(oldA) {
+		t.Fatalf("queued deletions = %v; want old device-a backup", queued)
+	}
+	deletedA, _, ok := findBackupRecord(game, core.BackupRecordID(oldA))
+	if !ok || deletedA.DeletedAt == nil || deletedA.Status != core.BackupStatusPendingDelete || !deletedA.PendingDelete {
+		t.Fatalf("old device-a backup was not tombstoned: %+v", deletedA)
 	}
 	if _, _, ok := findBackupRecord(game, core.BackupRecordID(oldB)); !ok {
 		t.Fatal("another device's automatic backup was removed")
 	}
-	if _, err := os.Stat(core.BackupLocalPathForRecord(dataDir, game.ID, oldA)); !os.IsNotExist(err) {
-		t.Fatalf("old device-a cache still exists: %v", err)
+	if _, err := os.Stat(core.BackupLocalPathForRecord(dataDir, game.ID, oldA)); err != nil {
+		t.Fatalf("old device-a cache was removed before remote deletion: %v", err)
 	}
 	if _, err := os.Stat(core.BackupLocalPathForRecord(dataDir, game.ID, oldB)); err != nil {
 		t.Fatalf("device-b cache was removed: %v", err)

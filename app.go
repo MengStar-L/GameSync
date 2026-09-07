@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"gamesync/internal/core"
+	"gamesync/internal/steam"
 
 	wailsruntime "github.com/wailsapp/wails/v2/pkg/runtime"
 )
@@ -61,6 +62,12 @@ type App struct {
 	backupDeleteMu           sync.Mutex
 	backupDeleteQueue        chan queuedBackupDelete
 	backupDeleteSet          map[string]queuedBackupDelete
+	backupTombstoneConfirmFn func(string, string) error
+	backupRetryMu            sync.Mutex
+	backupRetryTimer         backgroundTimer
+	backupRetryAfterFn       func(time.Duration, func()) backgroundTimer
+	backupRetryNowFn         func() time.Time
+	backupRetryStopped       bool
 	syncCoordinatorMu        sync.Mutex
 	backgroundSyncMu         sync.Mutex
 	backgroundSyncTimer      backgroundTimer
@@ -83,6 +90,13 @@ type App struct {
 	updateCheckStopped       bool
 	updateCheckAfterFn       func(time.Duration, func()) backgroundTimer
 	updateCheckFn            func(context.Context) (core.UpdateCheckResult, error)
+	migrationCleanupMu       sync.Mutex
+	migrationCleanupTimer    backgroundTimer
+	migrationCleanupAfterFn  func(time.Duration, func()) backgroundTimer
+	migrationCleanupStopped  bool
+	migrationCleanupTxID     string
+	migrationCleanupAttempts int
+	migrationCleanupID       uint64
 	syncInfraMu              sync.Mutex
 	deviceIndex              *core.DeviceIndexStore
 	saveChangeTracker        *core.SaveChangeTracker
@@ -92,9 +106,11 @@ type App struct {
 	switchStorageBusy        bool
 	remoteOpsMu              sync.RWMutex
 	handoffMu                sync.Mutex
-	catalogStoreFn           func(core.CloudflareAccount) (core.CatalogStore, error)
-	objectStoreFn            func(context.Context, core.CloudflareAccount) (core.ObjectStore, error)
-	verifyStorageFn          func(context.Context, core.CloudflareAccount) (core.CloudflareAccount, error)
+	catalogStoreFn           func(core.StorageAccount) (core.CatalogStore, error)
+	objectStoreFn            func(context.Context, core.StorageAccount) (core.ObjectStore, error)
+	verifyStorageFn          func(context.Context, core.StorageAccount) (core.StorageAccount, error)
+	steamManageMu            sync.Mutex
+	steamDiscovery           steamDiscoveryBackend
 }
 
 type queuedGameDelete struct {
@@ -122,16 +138,14 @@ func queuedBackupDeleteKey(gameID string, backupID string) string {
 }
 
 const (
-	r2FreeTierStorageBytes    int64  = 10 * 1024 * 1024 * 1024
-	backupRoutingReserveBytes int64  = 1 * 1024 * 1024 * 1024
-	coverReferenceScheme      string = "r2cover"
-	coverSourceRemoteURL             = "remote_url"
-	coverSourceLocalFile             = "local_file"
+	coverReferenceScheme string = "gamesynccover"
+	coverSourceRemoteURL        = "remote_url"
+	coverSourceLocalFile        = "local_file"
 )
 
 const (
 	msgRecoveryPasswordRequired         = "恢复密码不能为空"
-	msgPrimaryAccountNotConfigured      = "尚未配置主 Cloudflare 账号"
+	msgPrimaryAccountNotConfigured      = "尚未配置主 WebDAV 连接"
 	msgRecoveryPasswordDecryptFailed    = "当前恢复密码无法解密该账号凭据"
 	msgGameIDRequired                   = "游戏 ID 不能为空"
 	msgSyncPreparing                    = "正在准备同步存档，请稍候..."
@@ -156,7 +170,7 @@ const (
 	msgCoverLocalOnlyUploadFailed       = "封面已保存到本地，但上传云端失败: %v"
 	msgCoverSyncFailed                  = "存档已同步，但封面同步失败: %v"
 	msgCoverSyncing                     = "正在同步游戏封面..."
-	msgNoUsableCloudflareAccount        = "当前没有可用的 Cloudflare 账号"
+	msgNoUsableStorageAccount           = "当前没有可用的 WebDAV 连接"
 	msgParseCoverReferenceFailed        = "解析封面引用失败: %w"
 	msgUnsupportedCoverReference        = "不支持的封面引用: %s"
 	msgInvalidCoverReference            = "封面引用无效: %s"
@@ -168,13 +182,11 @@ const (
 	msgCatalogSyncRetrying              = "后台同步失败，30 秒后重试"
 	msgCatalogSyncSucceeded             = "云端目录已同步"
 	msgAutoBackupName                   = "自动游戏存档"
-	msgAccountIDNotFound                = "未找到对应的 Cloudflare 账号 ID"
-	msgAccountNotFound                  = "未找到对应的 Cloudflare 账号"
+	msgAccountIDNotFound                = "未找到对应的 WebDAV 连接 ID"
+	msgAccountNotFound                  = "未找到对应的 WebDAV 连接"
 	msgGameNotFound                     = "未找到对应游戏"
-	msgNoBackupGateways                 = "没有可用的备份存储网关（%s）"
-	msgNoBackupAccounts                 = "没有可用的 Cloudflare 备份存储账号"
-	msgFetchBackupUsageFailed           = "无法获取备份存储桶使用量（%s）"
-	msgBackupStorageNearLimit           = "所有备份存储桶都接近 10GB 免费额度上限，至少还需要 %s 可用空间"
+	msgNoBackupGateways                 = "没有可用的备份存储连接（%s）"
+	msgNoBackupAccounts                 = "没有可用的 WebDAV 备份连接"
 	msgLocalBackupRetained              = "%w；本地备份已保留在 %s"
 	msgUploadBackupFailed               = "上传备份到云端失败: %w"
 	msgExportAppBackupFailed            = "导出配置备份失败: %w"
@@ -183,30 +195,29 @@ const (
 	labelJSONBackupFile                 = "JSON 备份文件"
 	msgWriteBackupFileFailed            = "写入备份文件失败: %w"
 	msgReadBackupFileFailed             = "读取备份文件失败: %w"
-	msgStorageSwitchBusy                = "存储切换正在进行中，请稍候"
+	msgStorageSwitchBusy                = "WebDAV 迁移正在进行中，请稍候"
 	msgStorageSwitchTargetRequired      = "请选择一个已有连接或填写一个新连接"
-	msgStorageSwitchSameProvider        = "目标连接必须使用另一种存储方式"
-	msgStorageSwitchVerifying           = "正在验证新存储账号的连通性与可写性..."
-	msgStorageSwitchVerifyFailed        = "新存储账号验证失败: %s"
-	msgStorageSwitchAccount             = "正在切换主账号并重置游戏同步锚点..."
-	msgStorageSwitchCatalog             = "正在初始化新云端并上传目录..."
-	msgStorageSwitchCatalogFailed       = "本地已切换为新存储账号，但目录上传失败: %v；可稍后在游戏库手动同步补传"
-	msgStorageSwitchUploading           = "正在同步「%s」的存档 (%d/%d)..."
-	msgStorageSwitchDone                = "存储切换完成"
-	msgStorageSwitchDoneWithFailures    = "存储切换完成，但以下游戏未完成首次同步：%s；可稍后在游戏库继续同步"
+	msgStorageSwitchSameNamespace       = "目标 WebDAV 空间不能与当前主连接相同"
+	msgStorageSwitchTargetRetired       = "目标 WebDAV 连接已被删除，请先重新添加并验证后再迁移"
+	msgStorageSwitchVerifying           = "正在验证目标 WebDAV 的连通性与可写性..."
+	msgStorageSwitchVerifyFailed        = "目标 WebDAV 验证失败: %s"
+	msgStorageSwitchDone                = "WebDAV 迁移完成"
 	msgWebdavInitialPullRequired        = "WebDAV 云端目录尚未完成首次拉取；本地内容已保留，将在连接恢复后重试"
-	msgWebdavDifferentNamespace         = "已接入一个 WebDAV 同步空间；如需更改服务器地址或根目录，请使用“切换存储方式”"
+	msgWebdavDifferentNamespace         = "服务器地址、根目录或用户名已变化；请使用“迁移 WebDAV”完整切换存储空间"
 )
 
 func NewApp() *App {
 	return &App{
-		engine:             core.NewEngine(),
-		deleteGameQueue:    make(chan queuedGameDelete, 16),
-		deleteGamePending:  make(map[string]queuedGameDelete),
-		backupUploadQueue:  make(chan queuedBackupUpload, 32),
-		backupUploadSet:    make(map[string]queuedBackupUpload),
-		backupDeleteQueue:  make(chan queuedBackupDelete, 32),
-		backupDeleteSet:    make(map[string]queuedBackupDelete),
+		engine:            core.NewEngine(),
+		deleteGameQueue:   make(chan queuedGameDelete, 16),
+		deleteGamePending: make(map[string]queuedGameDelete),
+		backupUploadQueue: make(chan queuedBackupUpload, 32),
+		backupUploadSet:   make(map[string]queuedBackupUpload),
+		backupDeleteQueue: make(chan queuedBackupDelete, 32),
+		backupDeleteSet:   make(map[string]queuedBackupDelete),
+		backupRetryAfterFn: func(delay time.Duration, callback func()) backgroundTimer {
+			return time.AfterFunc(delay, callback)
+		},
 		syncGameLocks:      make(map[string]*sync.Mutex),
 		coverRetryTimers:   make(map[string]*time.Timer),
 		coverRetryAttempts: make(map[string]int),
@@ -217,12 +228,16 @@ func NewApp() *App {
 		updateCheckAfterFn: func(delay time.Duration, callback func()) backgroundTimer {
 			return time.AfterFunc(delay, callback)
 		},
+		migrationCleanupAfterFn: func(delay time.Duration, callback func()) backgroundTimer {
+			return time.AfterFunc(delay, callback)
+		},
 		backgroundDeferredGames: make(map[string]bool),
 		runningGameIDsFn:        core.RunningGameIDs,
 		runningGames:            make(map[string]bool),
 		catalogStoreFn:          newCatalogStore,
 		objectStoreFn:           newObjectStore,
 		verifyStorageFn:         verifyStorageAccount,
+		steamDiscovery:          steam.NewDiscoveryService(),
 	}
 }
 
@@ -232,10 +247,15 @@ func (a *App) startup(ctx context.Context) {
 		wailsruntime.LogErrorf(ctx, "startup failed: %v", err)
 		return
 	}
+	if err := a.recoverInterruptedBackupRestores(); err != nil {
+		wailsruntime.LogErrorf(ctx, "recover interrupted backup restores failed: %v", err)
+	}
 	if err := a.startSyncTracking(); err != nil {
 		wailsruntime.LogErrorf(ctx, "start save change tracking failed: %v", err)
 	}
+	a.startStorageMigrationCleanupScheduler()
 	a.startDeleteWorker()
+	a.requeuePendingGameCleanups()
 	a.startBackupUploadWorker()
 	a.startBackupDeleteWorker()
 	if err := a.restoreWindowState(); err != nil {
@@ -247,72 +267,45 @@ func (a *App) startup(ctx context.Context) {
 	if a.store != nil {
 		state := a.store.Snapshot()
 		needsInitialWebdavPull := false
-		if primary, err := findPrimaryAccount(state); err == nil {
-			needsInitialWebdavPull = core.AccountProvider(primary) == core.ProviderWebdav && !state.CatalogSync.InitialPullCompleted
+		if _, err := findPrimaryAccount(state); err == nil {
+			needsInitialWebdavPull = !state.CatalogSync.InitialPullCompleted
 		}
 		if a.store.HasPendingCatalogSync() || needsInitialWebdavPull {
 			a.queueRemoteCatalogSync("startup pending")
 		}
 	}
-	// 上传/删除队列为纯内存队列，重启后从注册表重入未完成任务（M9）
+	// 上传/删除队列为纯内存队列，重启后从注册表重入未完成任务（M9）。
 	go a.requeuePendingBackupOperations()
 	go a.verifyAccounts(false)
 	a.startBackgroundSyncScheduler()
 	a.startUpdateCheckScheduler()
 }
 
-// requeuePendingBackupOperations 启动时扫描全部游戏的 BackupRegistry：
-// pending_upload 重新入上传队列；pending_delete 与 DeleteRetryAt 已到期的
-// delete_failed 重新入删除队列。
-func (a *App) requeuePendingBackupOperations() {
+func (a *App) recoverInterruptedBackupRestores() error {
 	if a.store == nil {
-		return
+		return nil
 	}
-	now := time.Now()
-	type uploadTask struct{ gameID, backupID, accountID string }
-	type deleteTask struct{ gameID, backupID string }
-	uploads := make([]uploadTask, 0)
-	deletes := make([]deleteTask, 0)
+	seen := make(map[string]bool)
+	var failures []error
 	for _, game := range a.store.Snapshot().Games {
-		gameCopy := game
-		changed := false
-		for _, rawRecord := range gameCopy.BackupRegistry {
-			record := normalizeBackupRecord(rawRecord)
-			if record.DeletedAt != nil || record.Filename == "" {
-				continue
-			}
-			switch record.Status {
-			case core.BackupStatusPendingUpload:
-				if record.AccountID != "" {
-					uploads = append(uploads, uploadTask{gameCopy.ID, core.BackupRecordID(record), record.AccountID})
-				}
-			case core.BackupStatusPendingDelete:
-				deletes = append(deletes, deleteTask{gameCopy.ID, core.BackupRecordID(record)})
-			case core.BackupStatusDeleteFailed:
-				if record.DeleteRetryAt != nil && !record.DeleteRetryAt.After(now) {
-					record.Status = core.BackupStatusPendingDelete
-					record.PendingDelete = true
-					record.DeleteRetryAt = nil
-					upsertBackupRecord(&gameCopy, record)
-					changed = true
-					deletes = append(deletes, deleteTask{gameCopy.ID, core.BackupRecordID(record)})
-				}
-			}
+		savePath := strings.TrimSpace(game.SavePath)
+		if savePath == "" {
+			continue
 		}
-		if changed {
-			// 状态先落盘再入队，避免 worker 读到旧状态直接跳过
-			if _, err := a.store.UpsertGame(gameCopy); err != nil {
-				wailsruntime.LogErrorf(a.ctx, "requeue backup delete state persist failed for %s: %v", gameCopy.ID, err)
-				continue
-			}
+		absolute, err := filepath.Abs(savePath)
+		if err != nil {
+			failures = append(failures, fmt.Errorf("%s: %w", game.Name, err))
+			continue
+		}
+		if seen[absolute] {
+			continue
+		}
+		seen[absolute] = true
+		if _, err := core.RecoverInterruptedSaveChanges(absolute); err != nil {
+			failures = append(failures, fmt.Errorf("%s: %w", game.Name, err))
 		}
 	}
-	for _, task := range uploads {
-		a.enqueueBackupUpload(queuedBackupUpload{GameID: task.gameID, BackupID: task.backupID, AccountID: task.accountID})
-	}
-	for _, task := range deletes {
-		a.enqueueBackupDelete(queuedBackupDelete{GameID: task.gameID, BackupID: task.backupID})
-	}
+	return errors.Join(failures...)
 }
 
 func (a *App) startDeleteWorker() {
@@ -347,6 +340,8 @@ func (a *App) shutdown(ctx context.Context) {
 	a.ctx = ctx
 	a.stopBackgroundSyncScheduler()
 	a.stopUpdateCheckScheduler()
+	a.stopBackupRetryScheduler()
+	a.stopStorageMigrationCleanupScheduler()
 	a.closeSyncTracking()
 	a.stopCoverRetries()
 	if err := a.saveCurrentWindowState(); err != nil {
@@ -430,7 +425,7 @@ func (a *App) ApplyUpdateAndRestart(download core.UpdateDownloadResult) error {
 	return nil
 }
 
-func (a *App) SaveAccount(account core.CloudflareAccount) (core.DashboardSnapshot, error) {
+func (a *App) SaveAccount(account core.StorageAccount) (core.DashboardSnapshot, error) {
 	if err := a.ensureReady(); err != nil {
 		return core.DashboardSnapshot{}, err
 	}
@@ -438,52 +433,115 @@ func (a *App) SaveAccount(account core.CloudflareAccount) (core.DashboardSnapsho
 	if err != nil {
 		return core.DashboardSnapshot{}, err
 	}
+	finished := false
+	defer func() {
+		if !finished {
+			finish()
+		}
+	}()
 	state := a.store.Snapshot()
-	if core.AccountProvider(account) == core.ProviderWebdav {
-		normalized, normalizeErr := core.NormalizeWebdavAccount(account)
-		if normalizeErr != nil {
-			finish()
-			return core.DashboardSnapshot{}, normalizeErr
-		}
-		account = normalized
-		if len(state.Accounts) > 0 {
-			matchingNamespace := false
-			for _, existing := range state.Accounts {
-				if core.AccountProvider(existing) == core.ProviderWebdav && existing.ID == account.ID {
-					matchingNamespace = true
-					break
-				}
-			}
-			if !matchingNamespace {
-				finish()
-				return core.DashboardSnapshot{}, errors.New(msgWebdavDifferentNamespace)
-			}
-		}
-	} else if primary, ok := a.store.PrimaryAccount(); ok && core.AccountProvider(primary) == core.ProviderWebdav {
-		matchingAccount := false
-		for _, existing := range state.Accounts {
-			if existing.ID == strings.TrimSpace(account.ID) {
-				matchingAccount = true
-				break
-			}
-		}
-		if !matchingAccount {
-			finish()
-			return core.DashboardSnapshot{}, errors.New(msgWebdavDifferentNamespace)
+	requestedID := strings.TrimSpace(account.ID)
+	var existing *core.StorageAccount
+	for index := range state.Accounts {
+		if state.Accounts[index].ID == requestedID {
+			copy := state.Accounts[index]
+			existing = &copy
+			break
 		}
 	}
-	firstWebdavAccount := len(state.Accounts) == 0 && core.AccountProvider(account) == core.ProviderWebdav
+	if requestedID != "" && existing == nil {
+		return core.DashboardSnapshot{}, errors.New(msgAccountNotFound)
+	}
+	normalized, normalizeErr := core.NormalizeStorageAccount(account)
+	if normalizeErr != nil {
+		return core.DashboardSnapshot{}, normalizeErr
+	}
+	account = normalized
+	if existing != nil && account.ID != existing.ID {
+		return core.DashboardSnapshot{}, errors.New(msgWebdavDifferentNamespace)
+	}
+	// New-account requests do not carry an ID, but WebDAV IDs are derived from
+	// the canonical namespace. Detect a canonical collision before deciding
+	// primary/enabled state so re-adding the same connection is an idempotent
+	// edit rather than an overwrite with "new secondary" defaults.
+	if existing == nil {
+		for index := range state.Accounts {
+			if state.Accounts[index].ID != account.ID {
+				continue
+			}
+			copy := state.Accounts[index]
+			existing = &copy
+			break
+		}
+	}
+	if existing != nil {
+		account.IsPrimary = existing.IsPrimary
+		account.Enabled = existing.Enabled
+		account.UsedBytes = existing.UsedBytes
+		if strings.TrimSpace(account.WebdavPassword) == "" {
+			account.WebdavPassword = existing.WebdavPassword
+		}
+	} else if len(state.Accounts) > 0 {
+		account.IsPrimary = false
+		account.Enabled = false
+	} else {
+		account.IsPrimary = true
+		account.Enabled = true
+	}
+	passwordChanged := existing == nil || account.WebdavPassword != existing.WebdavPassword
+	if passwordChanged {
+		account.CredentialRevision = core.NewID()
+		account.CredentialsBackedUp = false
+	} else {
+		account.CredentialRevision = existing.CredentialRevision
+		account.CredentialsBackedUp = existing.CredentialsBackedUp
+	}
+	account.VerificationState = "pending"
+	account.LastVerifiedAt = nil
+	account.LastError = ""
+	verified, verifyErr := a.verifyStorageAccountFor(a.syncContext(), account)
+	if verifyErr != nil || strings.TrimSpace(verified.LastError) != "" {
+		if verifyErr != nil {
+			return core.DashboardSnapshot{}, verifyErr
+		}
+		return core.DashboardSnapshot{}, errors.New(strings.TrimSpace(verified.LastError))
+	}
+	verified.ID = account.ID
+	verified.Name = account.Name
+	verified.WebdavURL = account.WebdavURL
+	verified.WebdavUsername = account.WebdavUsername
+	verified.WebdavPassword = account.WebdavPassword
+	verified.WebdavRoot = account.WebdavRoot
+	verified.IsPrimary = account.IsPrimary
+	verified.Enabled = account.Enabled
+	verified.VerificationState = "valid"
+	verified.LastError = ""
+	verified.CredentialRevision = account.CredentialRevision
+	verified.CredentialsBackedUp = account.CredentialsBackedUp
+	if verified.LastVerifiedAt == nil {
+		now := time.Now()
+		verified.LastVerifiedAt = &now
+	}
+	account = verified
+	firstAccount := len(state.Accounts) == 0
 	if _, err := a.store.UpsertAccount(account); err != nil {
-		finish()
 		return core.DashboardSnapshot{}, err
 	}
-	if firstWebdavAccount {
+	if firstAccount {
 		if err := a.store.ResetCatalogInitialPull(); err != nil {
-			finish()
 			return core.DashboardSnapshot{}, err
 		}
 	}
+	if passwordChanged {
+		_ = a.store.SetRecoveryStatus(func(status *core.RecoveryStatus) {
+			status.PendingCredentialBackup = true
+		})
+	}
+	finished = true
 	finish()
+	// Account changes are the wake-up event for locally retained backups that
+	// could not be routed when they were created. These records have no timer.
+	a.requeuePendingBackupOperations()
 	a.queueRemoteCatalogSync("account save")
 	return a.snapshot()
 }
@@ -496,21 +554,21 @@ func (a *App) SetRecoveryPassword(password string) (core.DashboardSnapshot, erro
 	if password == "" {
 		return core.DashboardSnapshot{}, errors.New(msgRecoveryPasswordRequired)
 	}
-	a.recoveryPassword = password
+	a.remoteOpsMu.Lock()
+	previousStatus := a.store.Snapshot().RecoveryStatus
 	if err := a.store.SetRecoveryStatus(func(status *core.RecoveryStatus) {
 		status.HasRecoveryPassword = true
 		status.LastRecoveryError = ""
 	}); err != nil {
+		_ = a.store.SetRecoveryStatus(func(status *core.RecoveryStatus) {
+			*status = previousStatus
+		})
+		a.remoteOpsMu.Unlock()
 		return core.DashboardSnapshot{}, err
 	}
+	a.recoveryPassword = password
+	a.remoteOpsMu.Unlock()
 	a.queueRemoteCatalogSync("recovery password update")
-	if migration := a.store.Snapshot().StorageMigration; migration != nil && migration.ConflictGameID == "" {
-		go func(transactionID string) {
-			if _, err := a.ResumeStorageMigration(core.StorageMigrationResumeRequest{TransactionID: transactionID}); err != nil {
-				wailsruntime.LogErrorf(a.ctx, "resume storage migration after recovery password update failed: %v", err)
-			}
-		}(migration.TransactionID)
-	}
 	return a.snapshot()
 }
 
@@ -551,12 +609,14 @@ func (a *App) restoreFromPrimary(password string, verifyAfter bool) (core.Dashbo
 		return core.DashboardSnapshot{}, err
 	}
 	catalog, encrypted = normalizeRemoteCatalogForMerge(catalog, encrypted)
+	credentialsCurrent := catalogCredentialsAreCurrent(catalog.Accounts, encrypted)
 
 	catalog, failures := prepareCatalogForOrdinaryMerge(a.store.Snapshot(), catalog, encrypted, password)
 	if len(failures) > 0 {
 		_ = a.store.SetRecoveryStatus(func(status *core.RecoveryStatus) {
 			status.LastRecoveryError = msgRecoveryPasswordDecryptFailed
 		})
+		return core.DashboardSnapshot{}, catalogCredentialFailure(failures)
 	}
 
 	if err := a.mergeRemoteCatalog(catalog); err != nil {
@@ -566,7 +626,7 @@ func (a *App) restoreFromPrimary(password string, verifyAfter bool) (core.Dashbo
 		return core.DashboardSnapshot{}, err
 	}
 	_ = a.store.SetRecoveryStatus(func(status *core.RecoveryStatus) {
-		status.PendingCredentialBackup = false
+		status.PendingCredentialBackup = !credentialsCurrent
 		status.LastRecoveryError = ""
 	})
 	if verifyAfter {
@@ -576,13 +636,38 @@ func (a *App) restoreFromPrimary(password string, verifyAfter bool) (core.Dashbo
 }
 
 func (a *App) mergeRemoteCatalog(catalog core.RemoteCatalog) error {
-	before := a.store.Snapshot().Preferences.BackgroundSyncIntervalSeconds
+	beforeState := a.store.Snapshot()
+	before := beforeState.Preferences.BackgroundSyncIntervalSeconds
 	if err := a.store.MergeRemoteCatalog(catalog); err != nil {
 		return err
 	}
-	after := a.store.Snapshot().Preferences.BackgroundSyncIntervalSeconds
+	afterState := a.store.Snapshot()
+	after := afterState.Preferences.BackgroundSyncIntervalSeconds
 	if before != after {
 		a.resetBackgroundSyncScheduler()
+	}
+	previouslyDisabled := make(map[string]bool, len(beforeState.Games))
+	for _, game := range beforeState.Games {
+		previouslyDisabled[game.ID] = game.ManagementDisabled
+	}
+	for _, game := range afterState.Games {
+		if game.ManagementDisabled {
+			a.clearCoverRetry(game.ID)
+			a.removeGameSyncTracking(game.ID)
+			a.markGameRunning(game.ID, false)
+			a.backgroundSyncMu.Lock()
+			delete(a.backgroundDeferredGames, game.ID)
+			a.backgroundSyncMu.Unlock()
+			continue
+		}
+		if previouslyDisabled[game.ID] {
+			if err := a.refreshGameSyncTracking(game, false); err != nil && a.ctx != nil {
+				wailsruntime.LogWarningf(a.ctx, "refresh save tracking after remote manage failed for %s: %v", game.ID, err)
+			}
+		}
+	}
+	if hasWaitingBackupRoute(afterState.Games) && len(writableObjectAccounts(afterState)) > 0 {
+		a.requeuePendingBackupOperations()
 	}
 	return nil
 }
@@ -591,18 +676,35 @@ func (a *App) VerifyAccount(accountID string) (core.DashboardSnapshot, error) {
 	if err := a.ensureReady(); err != nil {
 		return core.DashboardSnapshot{}, err
 	}
-	finish, err := a.beginRemoteOperation()
+	// Connection verification is a local account-state mutation, not a catalog
+	// sync. Do not require catalog.json to be readable before probing WebDAV:
+	// otherwise a catalog recovery failure would incorrectly mark a reachable
+	// connection as invalid. The handoff/catalog restore is attempted separately
+	// after the verified state has been persisted.
+	finish, err := a.beginLocalAccountMutation()
 	if err != nil {
 		return core.DashboardSnapshot{}, err
 	}
-	defer finish()
+	finished := false
+	defer func() {
+		if !finished {
+			finish()
+		}
+	}()
 
 	account, err := findAccount(a.store.Snapshot(), accountID)
 	if err != nil {
 		return core.DashboardSnapshot{}, err
 	}
 
-	verifiedAccount, _ := verifyStorageAccount(a.syncContext(), account)
+	verifiedAccount, verifyErr := a.verifyStorageAccountFor(a.syncContext(), account)
+	if verifyErr != nil && strings.TrimSpace(verifiedAccount.LastError) == "" {
+		verifiedAccount.LastError = verifyErr.Error()
+	}
+	verifiedAccount.IsPrimary = account.IsPrimary
+	verifiedAccount.Enabled = account.Enabled
+	verifiedAccount.CredentialsBackedUp = account.CredentialsBackedUp
+	verifiedAccount.CredentialRevision = account.CredentialRevision
 	verificationState := "valid"
 	if verifiedAccount.LastError != "" {
 		verificationState = "invalid"
@@ -613,18 +715,34 @@ func (a *App) VerifyAccount(accountID string) (core.DashboardSnapshot, error) {
 		verificationState,
 		verifiedAccount.LastVerifiedAt,
 		verifiedAccount.LastError,
-		verifiedAccount.UsageWarning,
 		verifiedAccount.UsedBytes,
-		verifiedAccount.TokenExpiresAt,
 		verifiedAccount.CredentialsBackedUp,
 	); err != nil {
 		return core.DashboardSnapshot{}, err
 	}
+	finished = true
+	finish()
+	if verifyErr != nil || verifiedAccount.LastError != "" {
+		if verifyErr != nil {
+			return a.snapshotWithError(verifyErr)
+		}
+		return a.snapshotWithError(errors.New(verifiedAccount.LastError))
+	}
 	if verifiedAccount.IsPrimary && verifiedAccount.LastError == "" {
+		finishRemote, remoteErr := a.beginRemoteOperation()
+		if remoteErr != nil {
+			_ = a.store.SetRecoveryStatus(func(status *core.RecoveryStatus) {
+				status.LastRecoveryError = remoteErr.Error()
+			})
+			return a.snapshot()
+		}
 		snapshot, err := a.restoreFromPrimary("", false)
+		finishRemote()
 		if err != nil {
-			wailsruntime.LogErrorf(a.ctx, "restore secondary accounts after primary verify failed: %v", err)
-			return core.DashboardSnapshot{}, err
+			if a.ctx != nil {
+				wailsruntime.LogErrorf(a.ctx, "restore secondary accounts after primary verify failed: %v", err)
+			}
+			return a.snapshot()
 		}
 		go a.verifyAccounts(false)
 		return snapshot, nil
@@ -659,166 +777,6 @@ func (a *App) emitStorageSwitchProgress(stage string, message string, current in
 	})
 }
 
-// SwitchStoragePrimary 运行时切换存储方式：验证目标账号 → 旧账号全部停用（保留记录）→
-// 目标账号入主并重挂全部游戏、清零同步锚点 → 同步目录与每游戏存档到目标云端 →
-// 返回新快照。前置的"先同步旧云端"由前端负责，这里不做旧云端同步。
-// 失败语义：验证阶段失败无任何改动；账号切换落盘后的目录/存档上传失败不回滚，
-// 由 dirty 标记与用户手动同步自愈。
-func (a *App) legacySwitchStoragePrimary(request core.StorageSwitchRequest) (core.DashboardSnapshot, error) {
-	if err := a.ensureReady(); err != nil {
-		return core.DashboardSnapshot{}, err
-	}
-
-	// 并发重入闸：切换期间拒绝再次进入
-	a.switchStorageMu.Lock()
-	if a.switchStorageBusy {
-		a.switchStorageMu.Unlock()
-		return core.DashboardSnapshot{}, errors.New(msgStorageSwitchBusy)
-	}
-	a.switchStorageBusy = true
-	a.switchStorageMu.Unlock()
-	defer func() {
-		a.switchStorageMu.Lock()
-		a.switchStorageBusy = false
-		a.switchStorageMu.Unlock()
-	}()
-
-	account, err := resolveStorageSwitchTarget(a.store.Snapshot(), request)
-	if err != nil {
-		return core.DashboardSnapshot{}, err
-	}
-
-	// 第 1 步 verify：校验新账号连通/可写，失败即返回，全程无副作用
-	a.emitStorageSwitchProgress("verify", msgStorageSwitchVerifying, 0, 0)
-	verifiedAccount, verifyErr := verifyStorageAccount(a.syncContext(), account)
-	if verifiedAccount.LastError != "" {
-		return core.DashboardSnapshot{}, fmt.Errorf(msgStorageSwitchVerifyFailed, verifiedAccount.LastError)
-	}
-	if verifyErr != nil {
-		return core.DashboardSnapshot{}, fmt.Errorf(msgStorageSwitchVerifyFailed, verifyErr)
-	}
-	verifiedAccount.ID = account.ID
-	verifiedAccount.VerificationState = "valid"
-
-	// 第 2 步 account：store 层一次锁内原子完成旧账号停用、新账号入主、游戏重挂与锚点清零
-	a.emitStorageSwitchProgress("account", msgStorageSwitchAccount, 0, 0)
-	newAccount, err := a.store.SwitchPrimaryStorage(verifiedAccount)
-	if err != nil {
-		return core.DashboardSnapshot{}, err
-	}
-	a.emitStateUpdated()
-
-	// 第 3 步 catalog：新账号建 schema 后走既有收敛环把目录推上新云端
-	// （findPrimaryAccount 此时已解析到新主账号）
-	a.emitStorageSwitchProgress("catalog", msgStorageSwitchCatalog, 0, 0)
-	catalogStore, err := newCatalogStore(newAccount)
-	if err == nil {
-		err = catalogStore.EnsureSchema(a.syncContext())
-	}
-	if err == nil {
-		if markErr := a.store.MarkCatalogDirty(); markErr != nil {
-			wailsruntime.LogErrorf(a.ctx, "mark catalog dirty during storage switch failed: %v", markErr)
-		}
-		err = a.syncRemoteCatalog()
-	}
-	if err != nil {
-		// 不回滚：本地已是新配置，目录保持 dirty，由后台重试/手动同步自愈
-		_ = a.store.MarkCatalogSyncFailed(err.Error())
-		return core.DashboardSnapshot{}, fmt.Errorf(msgStorageSwitchCatalogFailed, err)
-	}
-
-	// 第 4 步 upload：逐个游戏走普通同步（目标端为空时上传，已有数据时沿用冲突规则）；
-	// 单游戏失败记录继续，最后失败清单入 done 消息
-	failures := a.syncGamesOnNewStorage()
-	// 本地 zip 仍存在的备份记录改挂新账号并重新入上传队列（复用启动重入机制）
-	a.repointLocalBackupsToAccount(newAccount.ID)
-
-	// 第 5 步 done
-	doneMessage := msgStorageSwitchDone
-	if len(failures) > 0 {
-		doneMessage = fmt.Sprintf(msgStorageSwitchDoneWithFailures, strings.Join(failures, "、"))
-	}
-	a.emitStorageSwitchProgress("done", doneMessage, 0, 0)
-	return a.snapshot()
-}
-
-// syncGamesOnNewStorage 对每个 savePath 非空且启用同步的游戏复用 RunSync，
-// 内部含 lockGameSync 与 SyncGameWithGateway；返回失败或冲突游戏名清单。
-func (a *App) syncGamesOnNewStorage() []string {
-	state := a.store.Snapshot()
-	targets := make([]core.Game, 0, len(state.Games))
-	for _, game := range state.Games {
-		if strings.TrimSpace(game.SavePath) == "" || !game.Sync.Enabled {
-			continue
-		}
-		targets = append(targets, game)
-	}
-	total := len(targets)
-	var failures []string
-	for index, game := range targets {
-		a.emitStorageSwitchProgress("upload", fmt.Sprintf(msgStorageSwitchUploading, game.Name, index+1, total), index+1, total)
-		snapshot, err := a.RunSync(core.SyncRunRequest{GameID: game.ID})
-		if err != nil {
-			failures = append(failures, fmt.Sprintf("%s（%v）", game.Name, err))
-			continue
-		}
-		if synced, findErr := findGame(snapshot.State, game.ID); findErr == nil && synced.LastSync != nil {
-			switch synced.LastSync.Status {
-			case "success":
-				// 已完成。
-			case "conflict":
-				failures = append(failures, fmt.Sprintf("%s（存在同步冲突）", game.Name))
-			default:
-				message := strings.TrimSpace(synced.LastSync.Message)
-				if message == "" {
-					message = synced.LastSync.Status
-				}
-				failures = append(failures, fmt.Sprintf("%s（%s）", game.Name, message))
-			}
-		}
-	}
-	return failures
-}
-
-// repointLocalBackupsToAccount 把 BackupRegistry 中本地 zip 仍存在的备份记录改挂
-// 新账号并置为 pending_upload，随后复用 requeuePendingBackupOperations 重新入上传队列。
-// 带删除意图或本地 zip 已缺失的记录保持原状（仅保留历史）。
-func (a *App) repointLocalBackupsToAccount(accountID string) {
-	accountID = strings.TrimSpace(accountID)
-	if accountID == "" {
-		return
-	}
-	for _, game := range a.store.Snapshot().Games {
-		gameCopy := game
-		changed := false
-		for _, rawRecord := range gameCopy.BackupRegistry {
-			record := normalizeBackupRecord(rawRecord)
-			if record.Filename == "" || record.DeletedAt != nil {
-				continue
-			}
-			if record.Status == core.BackupStatusPendingDelete || record.Status == core.BackupStatusDeleteFailed {
-				continue
-			}
-			localPath := filepath.Join(a.store.DataDir(), "backups", gameCopy.ID, record.Filename)
-			if _, statErr := os.Stat(localPath); statErr != nil {
-				continue
-			}
-			record.AccountID = accountID
-			record.Status = core.BackupStatusPendingUpload
-			record.LastError = ""
-			upsertBackupRecord(&gameCopy, record)
-			changed = true
-		}
-		if changed {
-			// 状态先落盘再入队，避免 worker 读到旧状态直接跳过（与启动重入同一纪律）
-			if _, err := a.store.UpsertGame(gameCopy); err != nil {
-				wailsruntime.LogErrorf(a.ctx, "repoint backups to new storage failed for %s: %v", gameCopy.ID, err)
-			}
-		}
-	}
-	a.requeuePendingBackupOperations()
-}
-
 func (a *App) SaveGame(game core.Game) (core.DashboardSnapshot, error) {
 	if err := a.ensureReady(); err != nil {
 		return core.DashboardSnapshot{}, err
@@ -831,6 +789,11 @@ func (a *App) SaveGame(game core.Game) (core.DashboardSnapshot, error) {
 	if strings.TrimSpace(game.ID) == "" {
 		game.ID = core.NewID()
 	}
+	if err := core.ValidateGameID(game.ID); err != nil {
+		return core.DashboardSnapshot{}, err
+	}
+	unlock := a.lockGameSync(game.ID)
+	defer unlock()
 	state := a.store.Snapshot()
 	var existing *core.Game
 	for index := range state.Games {
@@ -841,7 +804,14 @@ func (a *App) SaveGame(game core.Game) (core.DashboardSnapshot, error) {
 		}
 	}
 	if existing != nil {
+		if err := requireManagedGame(*existing); err != nil {
+			return core.DashboardSnapshot{}, err
+		}
 		game = mergeEditableGameInput(*existing, game)
+	} else {
+		game.SteamAppID = ""
+		game.ManagementDisabled = false
+		game.SteamIntegrationUpdatedAt = time.Time{}
 	}
 	coverWarning, err := a.prepareAndPersistCover(&game, existing, state)
 	if err != nil {
@@ -1046,6 +1016,13 @@ func shouldReuseExistingCoverReference(state core.AppState, game, existing core.
 }
 
 func (a *App) syncGameCover(state core.AppState, game core.Game) error {
+	latest, err := findManagedGame(a.store.Snapshot(), game.ID)
+	if err != nil {
+		return err
+	}
+	game.ManagementDisabled = latest.ManagementDisabled
+	game.SteamAppID = latest.SteamAppID
+	game.SteamIntegrationUpdatedAt = latest.SteamIntegrationUpdatedAt
 	if strings.TrimSpace(game.CoverPath) == "" &&
 		strings.TrimSpace(game.CoverSource) == "" &&
 		strings.TrimSpace(game.CoverLocalPath) == "" {
@@ -1235,15 +1212,20 @@ func (a *App) DeleteGame(gameID string) (core.DashboardSnapshot, error) {
 		return core.DashboardSnapshot{}, err
 	}
 	defer finish()
+	unlock := a.lockGameSync(gameID)
 
 	state := a.store.Snapshot()
-	if err := a.store.DeleteGame(gameID); err != nil {
-		return core.DashboardSnapshot{}, err
+	deleteErr := a.store.DeleteGame(gameID)
+	unlock()
+	if deleteErr != nil {
+		return core.DashboardSnapshot{}, deleteErr
 	}
 	a.removeGameSyncTracking(gameID)
-	a.queueRemoteCatalogSync("game delete")
 	if err := a.cleanupDeletedGameRemote(state, gameID); err != nil {
 		wailsruntime.LogErrorf(a.ctx, "cleanup deleted game %s failed: %v", gameID, err)
+		if cleanup, ok := findPendingGameCleanup(a.store.Snapshot(), gameID); ok {
+			a.schedulePendingGameCleanup(cleanup)
+		}
 	}
 	return a.snapshot()
 }
@@ -1253,7 +1235,6 @@ func (a *App) RequestDeleteGame(gameID string) error {
 		return err
 	}
 
-	a.startDeleteWorker()
 	gameID = strings.TrimSpace(gameID)
 	if gameID == "" {
 		return errors.New(msgGameIDRequired)
@@ -1271,27 +1252,40 @@ func (a *App) RequestDeleteGame(gameID string) error {
 	}
 	a.deleteGameMu.Unlock()
 
-	game, err := findGame(a.store.Snapshot(), gameID)
-	if err != nil {
-		return err
+	unlock := a.lockGameSync(gameID)
+	state := a.store.Snapshot()
+	game, gameErr := findGame(state, gameID)
+	request := queuedGameDelete{GameID: gameID}
+	newlyDeleted := false
+	if gameErr == nil {
+		request.GameName = game.Name
+		if err := a.store.DeleteGame(gameID); err != nil {
+			unlock()
+			return err
+		}
+		newlyDeleted = true
+	} else if cleanup, ok := findPendingGameCleanup(state, gameID); ok {
+		request.GameName = cleanup.GameName
+	} else {
+		unlock()
+		return gameErr
 	}
+	unlock()
 
-	request := queuedGameDelete{
-		GameID:   gameID,
-		GameName: game.Name,
+	if newlyDeleted {
+		a.removeGameSyncTracking(gameID)
 	}
-
-	a.deleteGameMu.Lock()
-	if _, exists := a.deleteGamePending[gameID]; !exists {
-		a.deleteGamePending[gameID] = request
-	}
-	a.deleteGameMu.Unlock()
-
-	a.deleteGameQueue <- request
 	a.emitRuntimeEvent("game:delete_queued", map[string]string{
 		"id":   request.GameID,
 		"name": request.GameName,
 	})
+	if newlyDeleted {
+		a.emitRuntimeEvent("game:delete_succeeded", map[string]string{"id": request.GameID})
+		a.emitStateUpdated()
+	}
+
+	a.startDeleteWorker()
+	a.enqueueGameDelete(request)
 	return nil
 }
 
@@ -1316,6 +1310,24 @@ func (a *App) enqueueGameDelete(request queuedGameDelete) {
 	a.deleteGameQueue <- request
 }
 
+func (a *App) enqueuePendingGameCleanup(request queuedGameDelete) {
+	request.GameID = strings.TrimSpace(request.GameID)
+	if request.GameID == "" {
+		return
+	}
+	a.deleteGameMu.Lock()
+	if _, exists := a.deleteGamePending[request.GameID]; exists {
+		a.deleteGameMu.Unlock()
+		return
+	}
+	a.deleteGamePending[request.GameID] = request
+	a.deleteGameMu.Unlock()
+	go func() {
+		defer a.finishQueuedGameDelete(request.GameID)
+		a.resumePendingGameCleanup(request)
+	}()
+}
+
 func (a *App) processQueuedGameDelete(request queuedGameDelete) {
 	if err := a.ensureReady(); err != nil {
 		a.finishQueuedGameDelete(request.GameID)
@@ -1334,27 +1346,49 @@ func (a *App) processQueuedGameDelete(request queuedGameDelete) {
 		return
 	}
 	defer finishRemote()
+	unlock := a.lockGameSync(request.GameID)
+	gameLockHeld := true
+	defer func() {
+		if gameLockHeld {
+			unlock()
+		}
+	}()
 
 	stateBeforeDelete := a.store.Snapshot()
-	if err := a.store.DeleteGame(request.GameID); err != nil {
+	_, gameExistsErr := findGame(stateBeforeDelete, request.GameID)
+	_, cleanupExists := findPendingGameCleanup(stateBeforeDelete, request.GameID)
+	newlyDeleted := gameExistsErr == nil
+	if !newlyDeleted && !cleanupExists {
 		a.finishQueuedGameDelete(request.GameID)
 		a.emitRuntimeEvent("game:delete_failed", map[string]string{
 			"id":    request.GameID,
-			"error": err.Error(),
+			"error": msgGameNotFound,
 			"stage": "local_delete",
 		})
-		// 删除失败恢复：推送最新快照让前端把乐观移除的条目复原（B1）
 		a.emitStateUpdated()
 		return
 	}
-	a.removeGameSyncTracking(request.GameID)
-
-	a.queueRemoteCatalogSync("game delete")
-	a.emitRuntimeEvent("game:delete_succeeded", map[string]string{
-		"id": request.GameID,
-	})
-	// 本地删除成功必须刷新前端快照，否则已删游戏在下次重渲染时以幽灵条目复现（M6）
-	a.emitStateUpdated()
+	if newlyDeleted {
+		if err := a.store.DeleteGame(request.GameID); err != nil {
+			a.finishQueuedGameDelete(request.GameID)
+			a.emitRuntimeEvent("game:delete_failed", map[string]string{
+				"id":    request.GameID,
+				"error": err.Error(),
+				"stage": "local_delete",
+			})
+			// 删除失败恢复：推送最新快照让前端把乐观移除的条目复原（B1）
+			a.emitStateUpdated()
+			return
+		}
+		a.removeGameSyncTracking(request.GameID)
+		a.emitRuntimeEvent("game:delete_succeeded", map[string]string{
+			"id": request.GameID,
+		})
+		// 本地删除成功必须刷新前端快照，否则已删游戏在下次重渲染时以幽灵条目复现（M6）
+		a.emitStateUpdated()
+	}
+	unlock()
+	gameLockHeld = false
 
 	if err := a.cleanupDeletedGameRemote(stateBeforeDelete, request.GameID); err != nil {
 		wailsruntime.LogErrorf(a.ctx, "cleanup deleted game %s failed: %v", request.GameID, err)
@@ -1364,6 +1398,9 @@ func (a *App) processQueuedGameDelete(request queuedGameDelete) {
 			"stage": "remote_cleanup",
 		})
 		a.emitStateUpdated()
+		if cleanup, ok := findPendingGameCleanup(a.store.Snapshot(), request.GameID); ok {
+			a.schedulePendingGameCleanup(cleanup)
+		}
 	}
 
 	a.finishQueuedGameDelete(request.GameID)
@@ -1390,7 +1427,11 @@ func (a *App) enqueueBackupUpload(request queuedBackupUpload) {
 	}
 	a.backupUploadSet[key] = request
 	a.backupUploadMu.Unlock()
-	a.backupUploadQueue <- request
+	select {
+	case a.backupUploadQueue <- request:
+	default:
+		go func() { a.backupUploadQueue <- request }()
+	}
 }
 
 func (a *App) finishQueuedBackupUpload(gameID string, backupID string) {
@@ -1407,62 +1448,100 @@ func (a *App) runBackupUploadWorker() {
 
 func (a *App) processQueuedBackupUpload(request queuedBackupUpload) {
 	defer a.finishQueuedBackupUpload(request.GameID, request.BackupID)
+	defer a.scheduleBackupRetryFromState()
 
 	if err := a.ensureReady(); err != nil {
 		return
 	}
-	finishRemote, remoteErr := a.beginRemoteOperation()
-	if remoteErr != nil {
-		time.AfterFunc(30*time.Second, func() { a.enqueueBackupUpload(request) })
-		return
-	}
-	defer finishRemote()
-	game, err := findGame(a.store.Snapshot(), request.GameID)
+	state := a.store.Snapshot()
+	game, err := findGame(state, request.GameID)
 	if err != nil {
 		return
 	}
 	record, _, ok := findBackupRecord(game, request.BackupID)
+	if !ok || normalizeBackupRecord(record).Status != core.BackupStatusPendingUpload ||
+		!backupUploadOwnedByDevice(record, state.Device.ID) {
+		return
+	}
+	finishRemote, remoteErr := a.beginRemoteOperation()
+	if remoteErr != nil {
+		if game, err := findGame(a.store.Snapshot(), request.GameID); err == nil {
+			unlock := a.lockGameSync(request.GameID)
+			a.markBackupUploadFailed(game, request.BackupID, remoteErr.Error(), true)
+			unlock()
+		}
+		return
+	}
+	defer finishRemote()
+	unlock := a.lockGameSync(request.GameID)
+	gameLocked := true
+	defer func() {
+		if gameLocked {
+			unlock()
+		}
+	}()
+	state = a.store.Snapshot()
+	game, err = findGame(state, request.GameID)
+	if err != nil {
+		return
+	}
+	if err := requireManagedGame(game); err != nil {
+		return
+	}
+	record, _, ok = findBackupRecord(game, request.BackupID)
 	if !ok || record.DeletedAt != nil {
 		return
 	}
 	record = normalizeBackupRecord(record)
-	if record.Status != core.BackupStatusPendingUpload {
+	if record.Status != core.BackupStatusPendingUpload || !backupUploadOwnedByDevice(record, state.Device.ID) {
 		return
 	}
 
 	backupPath := core.ExistingBackupLocalPathForRecord(a.store.DataDir(), game.ID, record)
 	info, statErr := os.Stat(backupPath)
 	if statErr != nil {
-		a.markBackupUploadFailed(game, request.BackupID, statErr.Error())
+		a.markBackupUploadFailed(game, request.BackupID, statErr.Error(), false)
 		return
 	}
 
 	account, err := findAccount(a.store.Snapshot(), request.AccountID)
-	if err != nil {
-		a.markBackupUploadFailed(game, request.BackupID, err.Error())
+	if err != nil || !hasUsableObjectAccount(account) {
+		if err == nil {
+			err = fmt.Errorf("WebDAV 连接 %s 当前不可用于备份上传", request.AccountID)
+		}
+		a.markBackupUploadFailed(game, request.BackupID, err.Error(), true)
 		return
 	}
-	state := a.store.Snapshot()
+	state = a.store.Snapshot()
 	primaryAccount, err := findPrimaryAccount(state)
 	if err != nil {
-		a.markBackupUploadFailed(game, request.BackupID, err.Error())
+		a.markBackupUploadFailed(game, request.BackupID, err.Error(), true)
 		return
 	}
-	gateway, err := newSplitStorageGateway(a.syncContext(), primaryAccount, account)
+	gateway, err := a.storageGatewayFor(a.syncContext(), primaryAccount, account)
 	if err != nil {
-		a.markBackupUploadFailed(game, request.BackupID, err.Error())
+		a.markBackupUploadFailed(game, request.BackupID, err.Error(), true)
 		return
 	}
 
 	remoteKey := core.BackupObjectKeyForRecord(game.ID, record)
 	if err := gateway.Objects.PutObjectFromFile(a.syncContext(), remoteKey, backupPath); err != nil {
-		a.markBackupUploadFailed(game, request.BackupID, err.Error())
+		a.markBackupUploadFailed(game, request.BackupID, err.Error(), true)
 		return
 	}
-	if record.Type == "auto" {
-		core.NewBackupManager(a.engine).CleanupCloudAutoBackups(a.syncContext(), gateway, game.ID, record.SourceDeviceID, record.Filename)
+	game, err = findManagedGame(a.store.Snapshot(), request.GameID)
+	if err != nil {
+		return
 	}
-
+	record, _, ok = findBackupRecord(game, request.BackupID)
+	if !ok || record.DeletedAt != nil {
+		return
+	}
+	record = normalizeBackupRecord(record)
+	if record.Status != core.BackupStatusPendingUpload ||
+		!backupUploadOwnedByDevice(record, a.store.Snapshot().Device.ID) {
+		return
+	}
 	record.AccountID = request.AccountID
 	record.ObjectKey = remoteKey
 	if record.CreatedAt.IsZero() {
@@ -1473,10 +1552,13 @@ func (a *App) processQueuedBackupUpload(request queuedBackupUpload) {
 	record.LastError = ""
 	record.LastDeleteError = ""
 	record.DeleteRetryAt = nil
+	record.RetryCount = 0
+	record.NextRetryAt = nil
 	upsertBackupRecord(&game, record)
+	queuedDeletes := []string(nil)
 	if record.Type == "auto" {
-		// 新 auto 备份此刻才真正 ready：清理更旧的 auto 记录与本地旧 zip（M9）
-		cleanupOlderAutoBackupArtifacts(&game, record, a.store.DataDir())
+		// 新 auto 备份 ready 后，先持久化旧记录墓碑，再由删除队列清理对象与本地 ZIP。
+		queuedDeletes = cleanupOlderAutoBackupArtifacts(&game, record, a.store.DataDir())
 	}
 	if record.Type != "auto" {
 		game.BackupStorageAccountID = request.AccountID
@@ -1485,8 +1567,16 @@ func (a *App) processQueuedBackupUpload(request queuedBackupUpload) {
 		wailsruntime.LogErrorf(a.ctx, "persist backup upload success %s/%s failed: %v", request.GameID, request.BackupID, err)
 		return
 	}
+	unlock()
+	gameLocked = false
 	a.queueRemoteCatalogSync("backup upload success")
 	a.emitStateUpdated()
+	if len(queuedDeletes) > 0 {
+		a.startBackupDeleteWorker()
+	}
+	for _, backupID := range queuedDeletes {
+		a.enqueueBackupDelete(queuedBackupDelete{GameID: game.ID, BackupID: backupID})
+	}
 	a.emitRuntimeEvent("game:backup_upload_succeeded", map[string]string{
 		"id":       request.GameID,
 		"filename": record.Filename,
@@ -1511,7 +1601,11 @@ func (a *App) enqueueBackupDelete(request queuedBackupDelete) {
 	}
 	a.backupDeleteSet[key] = request
 	a.backupDeleteMu.Unlock()
-	a.backupDeleteQueue <- request
+	select {
+	case a.backupDeleteQueue <- request:
+	default:
+		go func() { a.backupDeleteQueue <- request }()
+	}
 }
 
 func (a *App) finishQueuedBackupDelete(gameID string, backupID string) {
@@ -1528,40 +1622,101 @@ func (a *App) runBackupDeleteWorker() {
 
 func (a *App) processQueuedBackupDelete(request queuedBackupDelete) {
 	defer a.finishQueuedBackupDelete(request.GameID, request.BackupID)
+	defer a.scheduleBackupRetryFromState()
 
 	if err := a.ensureReady(); err != nil {
 		return
 	}
 	finishRemote, remoteErr := a.beginRemoteOperation()
 	if remoteErr != nil {
-		time.AfterFunc(30*time.Second, func() { a.enqueueBackupDelete(request) })
+		if game, err := findGame(a.store.Snapshot(), request.GameID); err == nil {
+			unlock := a.lockGameSync(request.GameID)
+			a.markBackupDeleteFailed(game, request.BackupID, remoteErr.Error())
+			unlock()
+		}
 		return
 	}
 	defer finishRemote()
+	unlock := a.lockGameSync(request.GameID)
+	gameLocked := true
+	defer func() {
+		if gameLocked {
+			unlock()
+		}
+	}()
 	game, err := findGame(a.store.Snapshot(), request.GameID)
 	if err != nil {
 		return
 	}
+	if err := requireManagedGame(game); err != nil {
+		return
+	}
 	record, _, ok := findBackupRecord(game, request.BackupID)
-	if !ok || record.DeletedAt != nil {
+	if !ok {
 		return
 	}
 	record = normalizeBackupRecord(record)
 	if record.Status != core.BackupStatusPendingDelete {
 		return
 	}
+	if record.DeletedAt == nil {
+		now := time.Now().UTC()
+		record.DeletedAt = &now
+		upsertBackupRecord(&game, record)
+		if _, err := a.store.UpsertGame(game); err != nil {
+			wailsruntime.LogErrorf(a.ctx, "persist backup tombstone %s/%s failed: %v", request.GameID, request.BackupID, err)
+			return
+		}
+		a.queueRemoteCatalogSync("backup delete tombstone")
+	}
 
-	gateways, gatewayErr := a.getBackupGateways(a.ctx, game)
+	unlock()
+	gameLocked = false
+	if err := a.confirmBackupTombstoneRemote(request.GameID, request.BackupID); err != nil {
+		unlock = a.lockGameSync(request.GameID)
+		gameLocked = true
+		if latest, findErr := findGame(a.store.Snapshot(), request.GameID); findErr == nil {
+			a.markBackupDeleteFailed(latest, request.BackupID, fmt.Sprintf("同步备份删除墓碑失败: %v", err))
+		}
+		return
+	}
+	unlock = a.lockGameSync(request.GameID)
+	gameLocked = true
+	game, err = findManagedGame(a.store.Snapshot(), request.GameID)
+	if err != nil {
+		return
+	}
+	record, _, ok = findBackupRecord(game, request.BackupID)
+	if !ok {
+		return
+	}
+	record = normalizeBackupRecord(record)
+	if record.Status != core.BackupStatusPendingDelete || record.DeletedAt == nil {
+		return
+	}
+
+	gateways, gatewayErr := a.getBackupGateways(a.syncContext(), game)
 	if gatewayErr != nil {
-		a.markBackupDeleteFailed(game, request.BackupID, gatewayErr.Error())
+		routedAccountID := strings.TrimSpace(record.AccountID)
+		if routedAccountID == "" || gateways[routedAccountID] == nil || gateways[routedAccountID].Objects == nil {
+			a.markBackupDeleteFailed(game, request.BackupID, gatewayErr.Error())
+			return
+		}
+	}
+	game, err = findManagedGame(a.store.Snapshot(), request.GameID)
+	if err != nil {
+		return
+	}
+	record, _, ok = findBackupRecord(game, request.BackupID)
+	if !ok || normalizeBackupRecord(record).Status != core.BackupStatusPendingDelete {
 		return
 	}
 	bm := core.NewBackupManager(a.engine)
-	if err := bm.DeleteBackup(a.ctx, game, request.BackupID, a.store.DataDir(), gateways); err != nil {
+	if err := bm.DeleteBackup(a.syncContext(), game, request.BackupID, a.store.DataDir(), gateways); err != nil {
 		a.markBackupDeleteFailed(game, request.BackupID, err.Error())
 		return
 	}
-	if err := a.finalizeBackupDeletion(game, request.BackupID); err != nil {
+	if err := a.finalizeBackupDeletion(game, normalizeBackupRecord(record)); err != nil {
 		wailsruntime.LogErrorf(a.ctx, "finalize backup deletion %s/%s failed: %v", request.GameID, request.BackupID, err)
 		return
 	}
@@ -1572,17 +1727,72 @@ func (a *App) processQueuedBackupDelete(request queuedBackupDelete) {
 	})
 }
 
-func (a *App) markBackupUploadFailed(game core.Game, backupID string, uploadErr string) {
+func (a *App) confirmBackupTombstoneRemote(gameID string, backupID string) error {
+	if a.backupTombstoneConfirmFn != nil {
+		return a.backupTombstoneConfirmFn(gameID, backupID)
+	}
+	a.syncCoordinatorMu.Lock()
+	defer a.syncCoordinatorMu.Unlock()
+	if _, err := a.pullRemoteCatalog(); err != nil {
+		return err
+	}
+	if err := a.syncRemoteCatalog(); err != nil {
+		return err
+	}
+
+	state := a.store.Snapshot()
+	primary, err := findPrimaryAccount(state)
+	if err != nil {
+		return err
+	}
+	catalogStore, err := a.catalogStoreFor(primary)
+	if err != nil {
+		return err
+	}
+	catalog, _, err := catalogStore.LoadRemoteCatalog(a.syncContext())
+	if err != nil {
+		return err
+	}
+	for _, game := range catalog.Games {
+		if game.ID != gameID {
+			continue
+		}
+		record, _, ok := findBackupRecord(game, backupID)
+		if ok && record.DeletedAt != nil {
+			return nil
+		}
+		break
+	}
+	return errors.New("远端目录尚未确认备份删除墓碑")
+}
+
+func (a *App) markBackupUploadFailed(game core.Game, backupID string, uploadErr string, retryable bool) {
+	state := a.store.Snapshot()
+	latest, err := findManagedGame(state, game.ID)
+	if err != nil {
+		return
+	}
+	game = latest
 	record, _, ok := findBackupRecord(game, backupID)
 	if !ok {
 		return
 	}
 	record = normalizeBackupRecord(record)
+	if !backupUploadOwnedByDevice(record, state.Device.ID) {
+		return
+	}
 	record.Status = core.BackupStatusUploadFailed
 	record.PendingDelete = false
 	record.LastError = strings.TrimSpace(uploadErr)
 	record.LastDeleteError = ""
 	record.DeleteRetryAt = nil
+	if retryable {
+		record.RetryCount++
+		next := a.backupRetryNow().Add(backupRetryDelay(record.RetryCount))
+		record.NextRetryAt = &next
+	} else {
+		record.NextRetryAt = nil
+	}
 	upsertBackupRecord(&game, record)
 	if _, err := a.store.UpsertGame(game); err == nil {
 		a.queueRemoteCatalogSync("backup upload failed")
@@ -1596,21 +1806,29 @@ func (a *App) markBackupUploadFailed(game core.Game, backupID string, uploadErr 
 		if record.Type == "auto" {
 			a.emitRuntimeEvent("game:backup_error", map[string]string{"id": game.ID, "error": record.LastError})
 		}
+		a.scheduleBackupRetryFromState()
 	}
 }
 
 func (a *App) markBackupDeleteFailed(game core.Game, backupID string, deleteErr string) {
+	latest, err := findManagedGame(a.store.Snapshot(), game.ID)
+	if err != nil {
+		return
+	}
+	game = latest
 	record, _, ok := findBackupRecord(game, backupID)
 	if !ok {
 		return
 	}
-	now := time.Now()
 	record = normalizeBackupRecord(record)
 	record.Status = core.BackupStatusDeleteFailed
 	record.PendingDelete = false
 	record.LastError = strings.TrimSpace(deleteErr)
 	record.LastDeleteError = record.LastError
-	record.DeleteRetryAt = &now
+	record.RetryCount++
+	next := a.backupRetryNow().Add(backupRetryDelay(record.RetryCount))
+	record.NextRetryAt = &next
+	record.DeleteRetryAt = &next
 	upsertBackupRecord(&game, record)
 	if _, err := a.store.UpsertGame(game); err == nil {
 		a.queueRemoteCatalogSync("backup delete failed")
@@ -1621,11 +1839,61 @@ func (a *App) markBackupDeleteFailed(game core.Game, backupID string, deleteErr 
 			"backupId": backupID,
 			"error":    record.LastError,
 		})
+		a.scheduleBackupRetryFromState()
 	}
 }
 
-func (a *App) finalizeBackupDeletion(game core.Game, backupID string) error {
-	removeBackupRecord(&game, backupID)
+func sameBackupRecordVersion(current core.BackupRecord, expected core.BackupRecord) bool {
+	current = normalizeBackupRecord(current)
+	expected = normalizeBackupRecord(expected)
+	return core.BackupRecordID(current) == core.BackupRecordID(expected) &&
+		current.CreatedAt.Equal(expected.CreatedAt) &&
+		current.ObjectKey == expected.ObjectKey &&
+		current.AccountID == expected.AccountID &&
+		current.SHA256 == expected.SHA256 &&
+		current.Status == expected.Status &&
+		timePointersEqual(current.DeletedAt, expected.DeletedAt)
+}
+
+func timePointersEqual(left *time.Time, right *time.Time) bool {
+	if left == nil || right == nil {
+		return left == right
+	}
+	return left.Equal(*right)
+}
+
+func (a *App) finalizeBackupDeletion(game core.Game, expected core.BackupRecord) error {
+	latest, err := findManagedGame(a.store.Snapshot(), game.ID)
+	if err != nil {
+		return err
+	}
+	game = latest
+	backupID := core.BackupRecordID(expected)
+	record, _, exists := findBackupRecord(game, backupID)
+	if exists && record.DeletedAt != nil &&
+		record.Status != core.BackupStatusPendingDelete &&
+		record.Status != core.BackupStatusDeleteFailed && !record.PendingDelete {
+		return nil
+	}
+	if exists && !sameBackupRecordVersion(record, expected) {
+		return errors.New("备份记录已发生变化，已取消删除收尾")
+	}
+	if exists {
+		expected = record
+	}
+	expected = normalizeBackupRecord(expected)
+	if expected.DeletedAt == nil {
+		now := time.Now().UTC()
+		expected.DeletedAt = &now
+	}
+	expected.Status = core.BackupStatusReady
+	expected.PendingDelete = false
+	expected.DeleteRetryAt = nil
+	expected.RetryCount = 0
+	expected.NextRetryAt = nil
+	expected.LastError = ""
+	expected.LastDeleteError = ""
+	upsertBackupRecord(&game, expected)
 	if _, err := a.store.UpsertGame(game); err != nil {
 		return err
 	}
@@ -1635,54 +1903,8 @@ func (a *App) finalizeBackupDeletion(game core.Game, backupID string) error {
 }
 
 func (a *App) cleanupDeletedGameRemote(state core.AppState, gameID string) error {
-	var errs []string
-
-	if game, storageAccount, err := findGameAndAccount(state, gameID); err == nil {
-		if clearErr := a.cleanupDeletedGameCover(state, game); clearErr != nil {
-			errs = append(errs, clearErr.Error())
-		}
-		if primary, primaryErr := findPrimaryAccount(state); primaryErr == nil {
-			if catalogStore, storeErr := newCatalogStore(primary); storeErr == nil {
-				if clearErr := catalogStore.ClearGameRecords(a.syncContext(), gameID); clearErr != nil {
-					errs = append(errs, clearErr.Error())
-				}
-			} else {
-				errs = append(errs, storeErr.Error())
-			}
-		}
-		if objects, err := newObjectStore(a.syncContext(), storageAccount); err == nil {
-			if clearErr := objects.ClearGameFiles(a.syncContext(), game.ID); clearErr != nil {
-				errs = append(errs, clearErr.Error())
-			}
-		}
-		if gateways, gatewayErr := a.getBackupGateways(a.syncContext(), game); gatewayErr == nil {
-			for _, gateway := range gateways {
-				if gateway == nil || gateway.Objects == nil {
-					continue
-				}
-				if clearErr := gateway.Objects.ClearPrefix(a.syncContext(), fmt.Sprintf("backups/%s/", game.ID)); clearErr != nil {
-					errs = append(errs, clearErr.Error())
-				}
-			}
-		}
-	} else if primary, primaryErr := findPrimaryAccount(state); primaryErr == nil {
-		if catalogStore, storeErr := newCatalogStore(primary); storeErr == nil {
-			if clearErr := catalogStore.ClearGameRecords(a.syncContext(), gameID); clearErr != nil {
-				errs = append(errs, clearErr.Error())
-			}
-		} else {
-			errs = append(errs, storeErr.Error())
-		}
-	}
-
-	if clearErr := a.cleanupDeletedGameLocalArtifacts(gameID); clearErr != nil {
-		errs = append(errs, clearErr.Error())
-	}
-
-	if len(errs) > 0 {
-		return errors.New(strings.Join(errs, "; "))
-	}
-	return nil
+	_ = state // The durable cleanup journal owns the original routing snapshot.
+	return a.processPendingGameCleanup(gameID)
 }
 
 func (a *App) cleanupDeletedGameCover(state core.AppState, game core.Game) error {
@@ -1711,10 +1933,15 @@ func (a *App) cleanupDeletedGameLocalArtifacts(gameID string) error {
 		return nil
 	}
 	var errs []string
-	for _, target := range []string{
-		filepath.Join(a.store.DataDir(), "covers", strings.TrimSpace(gameID)),
-		filepath.Join(a.store.DataDir(), "backups", strings.TrimSpace(gameID)),
+	for _, root := range []string{
+		filepath.Join(a.store.DataDir(), "covers"),
+		filepath.Join(a.store.DataDir(), "backups"),
 	} {
+		target, err := core.SafeLocalChildPath(root, gameID)
+		if err != nil {
+			errs = append(errs, err.Error())
+			continue
+		}
 		if err := os.RemoveAll(target); err != nil {
 			errs = append(errs, err.Error())
 		}
@@ -1905,7 +2132,16 @@ func (a *App) PrepareGameLaunch(gameID string, conflictChoice string) (map[strin
 	}
 
 	state := a.store.Snapshot()
-	game, storageAccount, err := findGameAndAccount(state, gameID)
+	game, err := findManagedGame(state, gameID)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(game.SavePath) != "" {
+		if _, err := core.RecoverInterruptedSaveChanges(game.SavePath); err != nil {
+			return nil, fmt.Errorf("recover interrupted backup restore: %w", err)
+		}
+	}
+	_, storageAccount, err := findGameAndAccount(state, gameID)
 	if err != nil {
 		return nil, err
 	}
@@ -1927,11 +2163,17 @@ func (a *App) PrepareGameLaunch(gameID string, conflictChoice string) (map[strin
 	}
 	if autoRestoreSnapshot == nil {
 		freshState := a.store.Snapshot()
-		if refreshedGame, refreshedAccount, refreshedErr := findGameAndAccount(freshState, gameID); refreshedErr == nil {
-			game = refreshedGame
-			storageAccount = refreshedAccount
-			state = freshState
+		refreshedGame, refreshedErr := findManagedGame(freshState, gameID)
+		if refreshedErr != nil {
+			return nil, refreshedErr
 		}
+		_, refreshedAccount, refreshedErr := findGameAndAccount(freshState, gameID)
+		if refreshedErr != nil {
+			return nil, refreshedErr
+		}
+		game = refreshedGame
+		storageAccount = refreshedAccount
+		state = freshState
 	}
 	primaryAccount, err := findPrimaryAccount(state)
 	if err != nil {
@@ -2280,6 +2522,20 @@ func (a *App) currentManifestMatchesLatestAuto(game core.Game, record core.Backu
 }
 
 func (a *App) prepareLatestAutoBackupForLaunch(game core.Game) (string, *core.DashboardSnapshot, error) {
+	if err := requireManagedGame(game); err != nil {
+		return "", nil, err
+	}
+	if !game.Sync.Enabled || strings.TrimSpace(game.SavePath) == "" {
+		return "", nil, nil
+	}
+	// 与同步/其它存档目录写入方互斥（M7）；本函数返回后 PrepareGameLaunch 才会调 RunSync，不会自死锁
+	unlock := a.lockGameSync(game.ID)
+	defer unlock()
+	latest, err := findManagedGame(a.store.Snapshot(), game.ID)
+	if err != nil {
+		return "", nil, err
+	}
+	game = latest
 	if !game.Sync.Enabled || strings.TrimSpace(game.SavePath) == "" {
 		return "", nil, nil
 	}
@@ -2287,9 +2543,6 @@ func (a *App) prepareLatestAutoBackupForLaunch(game core.Game) (string, *core.Da
 	if !ok {
 		return "", nil, nil
 	}
-	// 与同步/其它存档目录写入方互斥（M7）；本函数返回后 PrepareGameLaunch 才会调 RunSync，不会自死锁
-	unlock := a.lockGameSync(game.ID)
-	defer unlock()
 	if a.currentManifestMatchesLatestAuto(game, record) {
 		return "当前本地存档已是最新自动存档，正在启动游戏。", nil, nil
 	}
@@ -2313,7 +2566,10 @@ func (a *App) prepareLatestAutoBackupForLaunch(game core.Game) (string, *core.Da
 	if gatewayErr != nil {
 		if localPath := core.ExistingBackupLocalPathForRecord(a.store.DataDir(), game.ID, record); strings.TrimSpace(localPath) != "" {
 			if _, statErr := os.Stat(localPath); statErr != nil {
-				return "", nil, gatewayErr
+				routedAccountID := strings.TrimSpace(record.AccountID)
+				if routedAccountID == "" || gateways[routedAccountID] == nil || gateways[routedAccountID].Objects == nil {
+					return "", nil, gatewayErr
+				}
 			}
 		}
 	}
@@ -2357,7 +2613,9 @@ func (a *App) locateCoverCache(game core.Game) string {
 	if _, objectKey := coverCloudLocation(game); objectKey != "" {
 		name := filepath.Base(filepath.FromSlash(objectKey))
 		if name != "." && name != "" {
-			candidates = append(candidates, filepath.Join(a.store.DataDir(), "covers", strings.TrimSpace(game.ID), name))
+			if candidate, err := core.SafeLocalChildPath(filepath.Join(a.store.DataDir(), "covers"), game.ID, name); err == nil {
+				candidates = append(candidates, candidate)
+			}
 		}
 	}
 	if localPath := strings.TrimSpace(game.CoverLocalPath); localPath != "" && a.isManagedCoverCachePath(localPath, strings.TrimSpace(game.ID)) {
@@ -2371,7 +2629,10 @@ func (a *App) locateCoverCache(game core.Game) string {
 			return candidate
 		}
 	}
-	cacheDir := filepath.Join(a.store.DataDir(), "covers", strings.TrimSpace(game.ID))
+	cacheDir, err := core.SafeLocalChildPath(filepath.Join(a.store.DataDir(), "covers"), game.ID)
+	if err != nil {
+		return ""
+	}
 	matches, err := filepath.Glob(filepath.Join(cacheDir, "cover.*"))
 	if err != nil {
 		return ""
@@ -2393,7 +2654,10 @@ func (a *App) isManagedCoverCachePath(path string, gameID string) bool {
 	if path == "" || gameID == "" || a.store == nil {
 		return false
 	}
-	baseDir := filepath.Clean(filepath.Join(a.store.DataDir(), "covers", gameID))
+	baseDir, err := core.SafeLocalChildPath(filepath.Join(a.store.DataDir(), "covers"), gameID)
+	if err != nil {
+		return false
+	}
 	candidate := filepath.Clean(path)
 	relative, err := filepath.Rel(baseDir, candidate)
 	if err != nil {
@@ -2481,7 +2745,10 @@ func (a *App) downloadCloudCoverToCache(gameID string, accountID string, objectK
 	if name == "." || name == "" {
 		name = "cover" + chooseCoverExtension(objectKey, "")
 	}
-	targetPath := filepath.Join(a.store.DataDir(), "covers", strings.TrimSpace(gameID), name)
+	targetPath, err := core.SafeLocalChildPath(filepath.Join(a.store.DataDir(), "covers"), gameID, name)
+	if err != nil {
+		return "", "", fmt.Errorf(msgCreateCoverCacheDirFailed, err)
+	}
 	if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
 		return "", "", fmt.Errorf(msgCreateCoverCacheDirFailed, err)
 	}
@@ -2497,6 +2764,9 @@ func (a *App) downloadCloudCoverToCache(gameID string, accountID string, objectK
 
 func (a *App) writeCoverCache(gameID string, ext string, data []byte) (string, error) {
 	targetPath := a.coverCachePath(gameID, ext)
+	if targetPath == "" {
+		return "", errors.New("invalid cover cache path")
+	}
 	if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
 		return "", fmt.Errorf(msgCreateCoverCacheDirFailed, err)
 	}
@@ -2523,7 +2793,18 @@ func (a *App) writeCoverCache(gameID string, ext string, data []byte) (string, e
 }
 
 func (a *App) coverCachePath(gameID string, ext string) string {
-	return filepath.Join(a.store.DataDir(), "covers", strings.TrimSpace(gameID), "cover"+sanitizeCoverExtension(ext))
+	if a.store == nil {
+		return ""
+	}
+	target, err := core.SafeLocalChildPath(
+		filepath.Join(a.store.DataDir(), "covers"),
+		gameID,
+		"cover"+sanitizeCoverExtension(ext),
+	)
+	if err != nil {
+		return ""
+	}
+	return target
 }
 
 func (a *App) tryUploadCoverToCloud(state core.AppState, game core.Game, localPath string) (string, string, string) {
@@ -2590,19 +2871,16 @@ func (a *App) prepareGameCover(game core.Game) (string, string, error) {
 	return makeCoverReference(storageAccount.ID, remoteKey), storageAccount.ID, nil
 }
 
-func (a *App) resolveStorageAccountForGame(state core.AppState, game core.Game) (core.CloudflareAccount, error) {
+func (a *App) resolveStorageAccountForGame(state core.AppState, game core.Game) (core.StorageAccount, error) {
 	if accountID := strings.TrimSpace(game.StorageAccountID); accountID != "" {
-		return findAccount(state, accountID)
+		return findUsableStorageAccount(state, accountID)
 	}
 	for _, account := range state.Accounts {
 		if account.Enabled {
 			return account, nil
 		}
 	}
-	if len(state.Accounts) > 0 {
-		return state.Accounts[0], nil
-	}
-	return core.CloudflareAccount{}, errors.New(msgNoUsableCloudflareAccount)
+	return core.StorageAccount{}, errors.New(msgNoUsableStorageAccount)
 }
 
 func (a *App) loadCoverReferenceBytes(reference string) ([]byte, error) {
@@ -2628,20 +2906,21 @@ func (a *App) loadCoverReferenceBytes(reference string) ([]byte, error) {
 	return gateway.Objects.GetObjectBytes(a.syncContext(), objectKey)
 }
 
-func selectCoverStorageAccount(state core.AppState, game core.Game) (core.CloudflareAccount, bool) {
+func selectCoverStorageAccount(state core.AppState, game core.Game) (core.StorageAccount, bool) {
 	if accountID := strings.TrimSpace(game.StorageAccountID); accountID != "" {
 		for _, account := range state.Accounts {
 			if account.ID == accountID && hasUsableObjectAccount(account) {
 				return account, true
 			}
 		}
+		return core.StorageAccount{}, false
 	}
 	for _, account := range state.Accounts {
 		if hasUsableObjectAccount(account) {
 			return account, true
 		}
 	}
-	return core.CloudflareAccount{}, false
+	return core.StorageAccount{}, false
 }
 
 func coverCloudLocation(game core.Game) (string, string) {
@@ -2670,7 +2949,8 @@ func isDirectCoverSource(path string) bool {
 }
 
 func isCoverReference(path string) bool {
-	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(path)), coverReferenceScheme+"://")
+	scheme := strings.ToLower(strings.TrimSpace(path))
+	return strings.HasPrefix(scheme, coverReferenceScheme+"://")
 }
 
 func normalizeLocalCoverPath(path string) string {
@@ -2872,7 +3152,9 @@ func activeBackupRegistry(game *core.Game) []core.BackupRecord {
 	}
 	next := make([]core.BackupRecord, 0, len(game.BackupRegistry))
 	for _, record := range game.BackupRegistry {
-		if record.DeletedAt != nil {
+		status := strings.TrimSpace(record.Status)
+		if record.DeletedAt != nil && !record.PendingDelete &&
+			status != core.BackupStatusPendingDelete && status != core.BackupStatusDeleteFailed {
 			continue
 		}
 		next = append(next, record)
@@ -2955,6 +3237,9 @@ func normalizeBackupRecord(record core.BackupRecord) core.BackupRecord {
 	record.Status = strings.TrimSpace(record.Status)
 	record.LastError = strings.TrimSpace(record.LastError)
 	record.LastDeleteError = strings.TrimSpace(record.LastDeleteError)
+	if record.NextRetryAt == nil && record.Status == core.BackupStatusDeleteFailed {
+		record.NextRetryAt = record.DeleteRetryAt
+	}
 	if record.Type == "" {
 		record.Type = "manual"
 	}
@@ -2971,6 +3256,13 @@ func normalizeBackupRecord(record core.BackupRecord) core.BackupRecord {
 	}
 	if record.Status != core.BackupStatusDeleteFailed {
 		record.LastDeleteError = ""
+		record.DeleteRetryAt = nil
+	}
+	if record.Status != core.BackupStatusUploadFailed && record.Status != core.BackupStatusDeleteFailed {
+		record.NextRetryAt = nil
+		if record.Status == core.BackupStatusReady {
+			record.RetryCount = 0
+		}
 	}
 	return record
 }
@@ -3166,8 +3458,33 @@ func (a *App) ExportWindowState() (string, error) {
 	return string(content), nil
 }
 
+func remoteCatalogPreferences(preferences core.Preferences) *core.RemotePreferences {
+	return &core.RemotePreferences{
+		AutoSyncOnLaunch:              preferences.AutoSyncOnLaunch,
+		StartupSyncMode:               preferences.StartupSyncMode,
+		ConflictPolicy:                preferences.ConflictPolicy,
+		BackgroundSyncIntervalSeconds: preferences.BackgroundSyncIntervalSeconds,
+		SyncSettingsUpdatedAt:         preferences.SyncSettingsUpdatedAt,
+		GameCardMode:                  preferences.GameCardMode,
+		GameCardModeUpdatedAt:         preferences.GameCardModeUpdatedAt,
+		RawgAPIKey:                    preferences.RawgAPIKey,
+		SteamGridDBAPIKey:             preferences.SteamGridDBAPIKey,
+		RawgAPIKeyUpdatedAt:           preferences.RawgAPIKeyUpdatedAt,
+		SteamGridDBAPIKeyUpdatedAt:    preferences.SteamGridDBAPIKeyUpdatedAt,
+		TagOrder:                      preferences.TagOrder,
+		TagOrderUpdatedAt:             preferences.TagOrderUpdatedAt,
+		PinnedTags:                    preferences.PinnedTags,
+		PinnedTagsUpdatedAt:           preferences.PinnedTagsUpdatedAt,
+		SidebarNavOrder:               preferences.SidebarNavOrder,
+		SidebarNavOrderUpdatedAt:      preferences.SidebarNavOrderUpdatedAt,
+		FavoriteGames:                 preferences.FavoriteGames,
+		FavoriteGamesUpdatedAt:        preferences.FavoriteGamesUpdatedAt,
+		GameOrderUpdatedAt:            preferences.GameOrderUpdatedAt,
+	}
+}
+
 func (a *App) syncRemoteCatalog() error {
-	// pull-merge-repush 收敛环（M5/M11）：D1 行级守卫可能把本次 UPDATE 静默 no-op，
+	// pull-merge-repush 收敛环（M5/M11）：远端 CAS 竞争可能使本轮提交未包含全部字段，
 	// 因此 push 后必须回拉合并确认字段没有丢失，本地仍领先则重推，最多三轮
 	const maxPushRounds = 3
 	for round := 0; round < maxPushRounds; round++ {
@@ -3176,7 +3493,7 @@ func (a *App) syncRemoteCatalog() error {
 		if err != nil {
 			return err
 		}
-		if core.AccountProvider(primary) == core.ProviderWebdav && !state.CatalogSync.InitialPullCompleted {
+		if !state.CatalogSync.InitialPullCompleted {
 			return errors.New(msgWebdavInitialPullRequired)
 		}
 		catalogStore, err := a.catalogStoreFor(primary)
@@ -3187,7 +3504,16 @@ func (a *App) syncRemoteCatalog() error {
 			return err
 		}
 
-		encryptedCredentials, err := encryptCatalogCredentials(state.Accounts, a.recoveryPassword)
+		baselineRevision := a.store.LastKnownCatalogRevision()
+		outgoingCatalog := core.RemoteCatalog{
+			Accounts:          state.Accounts,
+			Games:             state.Games,
+			Preferences:       remoteCatalogPreferences(state.Preferences),
+			Tombstones:        activeCatalogTombstones(state),
+			StorageGeneration: state.StorageGeneration,
+			Handoff:           state.LastStorageHandoff,
+		}
+		encryptedCredentials, err := prepareCatalogCredentialsForSave(a.syncContext(), catalogStore, outgoingCatalog, a.recoveryPassword)
 		if err != nil {
 			return err
 		}
@@ -3197,41 +3523,46 @@ func (a *App) syncRemoteCatalog() error {
 			})
 		}
 
-		baselineRevision := a.store.LastKnownCatalogRevision()
-		revision, err := catalogStore.SaveRemoteCatalog(a.syncContext(), core.RemoteCatalog{
-			Accounts: state.Accounts,
-			Games:    state.Games,
-			Preferences: &core.RemotePreferences{
-				AutoSyncOnLaunch:              state.Preferences.AutoSyncOnLaunch,
-				StartupSyncMode:               state.Preferences.StartupSyncMode,
-				ConflictPolicy:                state.Preferences.ConflictPolicy,
-				BackgroundSyncIntervalSeconds: state.Preferences.BackgroundSyncIntervalSeconds,
-				SyncSettingsUpdatedAt:         state.Preferences.SyncSettingsUpdatedAt,
-				GameCardMode:                  state.Preferences.GameCardMode,
-				GameCardModeUpdatedAt:         state.Preferences.GameCardModeUpdatedAt,
-				RawgAPIKey:                    state.Preferences.RawgAPIKey,
-				SteamGridDBAPIKey:             state.Preferences.SteamGridDBAPIKey,
-				RawgAPIKeyUpdatedAt:           state.Preferences.RawgAPIKeyUpdatedAt,
-				SteamGridDBAPIKeyUpdatedAt:    state.Preferences.SteamGridDBAPIKeyUpdatedAt,
-				TagOrder:                      state.Preferences.TagOrder,
-				TagOrderUpdatedAt:             state.Preferences.TagOrderUpdatedAt,
-				PinnedTags:                    state.Preferences.PinnedTags,
-				PinnedTagsUpdatedAt:           state.Preferences.PinnedTagsUpdatedAt,
-				SidebarNavOrder:               state.Preferences.SidebarNavOrder,
-				SidebarNavOrderUpdatedAt:      state.Preferences.SidebarNavOrderUpdatedAt,
-				FavoriteGames:                 state.Preferences.FavoriteGames,
-				FavoriteGamesUpdatedAt:        state.Preferences.FavoriteGamesUpdatedAt,
-				GameOrderUpdatedAt:            state.Preferences.GameOrderUpdatedAt,
-			},
-			Tombstones:        activeCatalogTombstones(state),
-			StorageGeneration: state.StorageGeneration,
-			Handoff:           state.LastStorageHandoff,
-		}, encryptedCredentials, state.Device)
+		revision, err := catalogStore.SaveRemoteCatalogIfRevision(
+			a.syncContext(), outgoingCatalog, encryptedCredentials, state.Device, baselineRevision,
+		)
 		if err != nil {
+			if errors.Is(err, core.ErrRemoteCatalogChanged) {
+				changed, pullErr := a.pullRemoteCatalog()
+				if pullErr != nil {
+					return pullErr
+				}
+				if changed {
+					a.emitStateUpdated()
+				}
+				continue
+			}
 			_ = a.store.SetRecoveryStatus(func(status *core.RecoveryStatus) {
 				status.LastRecoveryError = err.Error()
 			})
 			return err
+		}
+
+		allCredentialsBackedUp := len(state.Accounts) == 0
+		if len(state.Accounts) > 0 {
+			allCredentialsBackedUp = true
+		}
+		for _, account := range state.Accounts {
+			blob, exists := encryptedCredentials[account.ID]
+			backedUp := exists && credentialBlobMatchesAccount(account, blob)
+			if !backedUp {
+				allCredentialsBackedUp = false
+			}
+			if err := a.store.UpdateAccountVerification(
+				account.ID,
+				account.VerificationState,
+				account.LastVerifiedAt,
+				account.LastError,
+				account.UsedBytes,
+				backedUp,
+			); err != nil {
+				return err
+			}
 		}
 
 		now := time.Now()
@@ -3239,12 +3570,11 @@ func (a *App) syncRemoteCatalog() error {
 			status.RemoteCatalogAvailable = true
 			status.LastCatalogSyncAt = &now
 			status.LastRecoveryError = ""
-			status.PendingCredentialBackup = false
-			if len(state.Accounts) > 1 {
-				status.LastCredentialBackupAt = &now
-			}
+			status.PendingCredentialBackup = !allCredentialsBackedUp
 			if strings.TrimSpace(a.recoveryPassword) != "" {
 				status.HasRecoveryPassword = true
+			}
+			if allCredentialsBackedUp && len(state.Accounts) > 0 {
 				status.LastCredentialBackupAt = &now
 			}
 		}); err != nil {
@@ -3270,7 +3600,10 @@ func (a *App) syncRemoteCatalog() error {
 			return err
 		}
 		catalog, encrypted = normalizeRemoteCatalogForMerge(catalog, encrypted)
-		catalog, _ = prepareCatalogForOrdinaryMerge(a.store.Snapshot(), catalog, encrypted, a.recoveryPassword)
+		catalog, failures := prepareCatalogForOrdinaryMerge(a.store.Snapshot(), catalog, encrypted, a.recoveryPassword)
+		if err := catalogCredentialFailure(failures); err != nil {
+			return err
+		}
 		before := catalogStateFingerprint(a.store.Snapshot())
 		if err := a.mergeRemoteCatalog(catalog); err != nil {
 			return err
@@ -3306,10 +3639,10 @@ func (a *App) syncRemoteCatalog() error {
 // catalogStateFingerprint 序列化目录相关状态用于变更检测（仅在内存中比较，不落盘）
 func catalogStateFingerprint(state core.AppState) string {
 	payload := struct {
-		Games       []core.Game              `json:"games"`
-		Accounts    []core.CloudflareAccount `json:"accounts"`
-		Preferences core.Preferences         `json:"preferences"`
-		Tombstones  core.CatalogTombstones   `json:"tombstones"`
+		Games       []core.Game            `json:"games"`
+		Accounts    []core.StorageAccount  `json:"accounts"`
+		Preferences core.Preferences       `json:"preferences"`
+		Tombstones  core.CatalogTombstones `json:"tombstones"`
 	}{state.Games, state.Accounts, state.Preferences, state.Tombstones}
 	content, _ := json.Marshal(payload)
 	return string(content)
@@ -3317,7 +3650,7 @@ func catalogStateFingerprint(state core.AppState) string {
 
 // localCatalogAheadOfRemote 判断合并后的本地目录是否仍持有远端缺失的更新（M5）：
 // 任一游戏分组时间戳/账号时间戳/偏好列表时间戳晚于远端对应值，或本地条目远端不存在，
-// 都说明本次 push 有字段被 D1 行级整 blob LWW 静默丢弃，需要再推一轮
+// 都说明本次 push 后仍有本地字段领先，需要再推一轮
 func localCatalogAheadOfRemote(state core.AppState, catalog core.RemoteCatalog) bool {
 	remoteGames := make(map[string]core.Game, len(catalog.Games))
 	for _, game := range catalog.Games {
@@ -3334,11 +3667,12 @@ func localCatalogAheadOfRemote(state core.AppState, catalog core.RemoteCatalog) 
 			groupTimestampNewer(game.TagsUpdatedAt, remote.TagsUpdatedAt, fallback) ||
 			groupTimestampNewer(game.SyncConfigUpdatedAt, remote.SyncConfigUpdatedAt, fallback) ||
 			groupTimestampNewer(game.StorageUpdatedAt, remote.StorageUpdatedAt, fallback) ||
+			groupTimestampNewer(game.SteamIntegrationUpdatedAt, remote.SteamIntegrationUpdatedAt, fallback) ||
 			groupTimestampNewer(game.RuntimeUpdatedAt, remote.RuntimeUpdatedAt, fallback) {
 			return true
 		}
 	}
-	remoteAccounts := make(map[string]core.CloudflareAccount, len(catalog.Accounts))
+	remoteAccounts := make(map[string]core.StorageAccount, len(catalog.Accounts))
 	for _, account := range catalog.Accounts {
 		remoteAccounts[account.ID] = account
 	}
@@ -3377,17 +3711,14 @@ func groupTimestampNewer(localAt time.Time, remoteAt time.Time, remoteFallback t
 }
 
 func activeCatalogTombstones(state core.AppState) core.CatalogTombstones {
-	gameUpdatedAt := make(map[string]time.Time, len(state.Games))
-	for _, game := range state.Games {
-		// 墓碑跳过判定用编辑时间（不含 Runtime，M6）：纯 playtime 写入不得压制墓碑
-		gameUpdatedAt[game.ID] = core.GameEditTimestamp(game)
-	}
 	accountUpdatedAt := make(map[string]time.Time, len(state.Accounts))
 	for _, account := range state.Accounts {
 		accountUpdatedAt[account.ID] = account.CatalogUpdatedAt
 	}
 	return core.CatalogTombstones{
-		Games:    activeTombstoneMap(state.Tombstones.Games, gameUpdatedAt),
+		// Game IDs are immutable and deletion is terminal. Never suppress a game
+		// tombstone because an inconsistent row happens to carry a newer edit time.
+		Games:    activeTombstoneMap(state.Tombstones.Games, nil),
 		Accounts: activeTombstoneMap(state.Tombstones.Accounts, accountUpdatedAt),
 	}
 }
@@ -3404,13 +3735,15 @@ func activeTombstoneMap(tombstones map[string]time.Time, updatedAtByID map[strin
 }
 
 func (a *App) queueRemoteCatalogSync(reason string) {
-	if a.ctx == nil {
-		return
-	}
 	if a.store != nil {
 		if err := a.store.MarkCatalogDirty(); err != nil {
-			wailsruntime.LogErrorf(a.ctx, "mark catalog dirty failed: %v", err)
+			if a.ctx != nil {
+				wailsruntime.LogErrorf(a.ctx, "mark catalog dirty failed: %v", err)
+			}
 		}
+	}
+	if a.ctx == nil {
+		return
 	}
 	a.catalogSyncMu.Lock()
 	defer a.catalogSyncMu.Unlock()
@@ -3598,7 +3931,13 @@ func (a *App) pullRemoteCatalog() (bool, error) {
 		return false, err
 	}
 	catalog, encrypted = normalizeRemoteCatalogForMerge(catalog, encrypted)
-	catalog, _ = prepareCatalogForOrdinaryMerge(state, catalog, encrypted, a.recoveryPassword)
+	catalog, failures := prepareCatalogForOrdinaryMerge(state, catalog, encrypted, a.recoveryPassword)
+	if err := catalogCredentialFailure(failures); err != nil {
+		_ = a.store.SetRecoveryStatus(func(status *core.RecoveryStatus) {
+			status.LastRecoveryError = err.Error()
+		})
+		return false, err
+	}
 	before := catalogStateFingerprint(state)
 	if err := a.mergeRemoteCatalog(catalog); err != nil {
 		return false, err
@@ -3662,9 +4001,7 @@ func (a *App) verifyAccounts(pullCatalogAfter bool) {
 			verificationState,
 			verifiedAccount.LastVerifiedAt,
 			verifiedAccount.LastError,
-			verifiedAccount.UsageWarning,
 			verifiedAccount.UsedBytes,
-			verifiedAccount.TokenExpiresAt,
 			verifiedAccount.CredentialsBackedUp,
 		); err != nil {
 			wailsruntime.LogErrorf(a.ctx, "store verified account failed: %v", err)
@@ -3729,7 +4066,7 @@ func (a *App) handleGameSessionEnded(gameID string, duration time.Duration) {
 		return
 	}
 	defer finishRemote()
-	gameToUpdate, err := findGame(a.store.Snapshot(), gameID)
+	gameToUpdate, err := findManagedGame(a.store.Snapshot(), gameID)
 	if err != nil {
 		a.emitGameEnded(gameID, duration)
 		return
@@ -3747,15 +4084,20 @@ func (a *App) handleGameSessionEnded(gameID string, duration time.Duration) {
 	}
 
 	a.emitGameEnded(gameID, duration)
-	a.emitRuntimeEvent("game:backup_starting", gameID)
 
 	bm := core.NewBackupManager(a.engine)
 	// 打包存档目录期间与同步/恢复互斥（M7），锁只覆盖读目录的短临界区
 	unlock := a.lockGameSync(gameID)
-	backup, err := bm.CreateBackup(context.Background(), gameToUpdate, "auto", msgAutoBackupName, a.store.Snapshot().Device.ID, a.store.DataDir(), nil)
+	latest, latestErr := findManagedGame(a.store.Snapshot(), gameID)
+	if latestErr != nil {
+		unlock()
+		return
+	}
+	a.emitRuntimeEvent("game:backup_starting", gameID)
+	backup, err := bm.CreateBackup(context.Background(), latest, "auto", msgAutoBackupName, a.store.Snapshot().Device.ID, a.store.DataDir(), nil)
 	unlock()
 	if err == nil && backup != nil {
-		backup, err = a.queueBackupUploadForGame(gameToUpdate, *backup)
+		backup, err = a.queueBackupUploadForGame(latest, *backup)
 	}
 	if err != nil {
 		a.emitRuntimeEvent("game:backup_error", map[string]string{"id": gameID, "error": err.Error()})
@@ -3770,10 +4112,10 @@ func (a *App) handleGameSessionEnded(gameID string, duration time.Duration) {
 	}
 }
 
-func findAccount(state core.AppState, accountID string) (core.CloudflareAccount, error) {
+func findAccount(state core.AppState, accountID string) (core.StorageAccount, error) {
 	accountID = strings.TrimSpace(accountID)
 	if accountID == "" {
-		return core.CloudflareAccount{}, errors.New(msgAccountIDNotFound)
+		return core.StorageAccount{}, errors.New(msgAccountIDNotFound)
 	}
 
 	for _, account := range state.Accounts {
@@ -3782,50 +4124,56 @@ func findAccount(state core.AppState, accountID string) (core.CloudflareAccount,
 		}
 	}
 
-	return core.CloudflareAccount{}, errors.New(msgAccountNotFound)
+	return core.StorageAccount{}, errors.New(msgAccountNotFound)
 }
 
-func resolveStorageSwitchTarget(state core.AppState, request core.StorageSwitchRequest) (core.CloudflareAccount, error) {
+func resolveStorageSwitchTarget(state core.AppState, request core.StorageSwitchRequest) (core.StorageAccount, error) {
 	existingID := strings.TrimSpace(request.ExistingAccountID)
 	hasExisting := existingID != ""
 	hasNew := request.NewAccount != nil
 	if hasExisting == hasNew {
-		return core.CloudflareAccount{}, errors.New(msgStorageSwitchTargetRequired)
+		return core.StorageAccount{}, errors.New(msgStorageSwitchTargetRequired)
 	}
 
 	primary, err := findPrimaryAccount(state)
 	if err != nil {
-		return core.CloudflareAccount{}, err
+		return core.StorageAccount{}, err
 	}
 
-	var target core.CloudflareAccount
+	var target core.StorageAccount
 	if hasExisting {
 		target, err = findAccount(state, existingID)
 		if err != nil {
-			return core.CloudflareAccount{}, err
+			return core.StorageAccount{}, err
 		}
 	} else {
 		target = *request.NewAccount
-		target.ID = ""
 	}
-	if core.AccountProvider(target) == core.AccountProvider(primary) {
-		return core.CloudflareAccount{}, errors.New(msgStorageSwitchSameProvider)
+	target, err = core.NormalizeStorageAccount(target)
+	if err != nil {
+		return core.StorageAccount{}, err
+	}
+	if target.ID == primary.ID {
+		return core.StorageAccount{}, errors.New(msgStorageSwitchSameNamespace)
+	}
+	if deletedAt, retired := activeCatalogTombstones(state).Accounts[target.ID]; retired && !deletedAt.IsZero() {
+		return core.StorageAccount{}, errors.New(msgStorageSwitchTargetRetired)
 	}
 	return target, nil
 }
 
-func findGameAndAccount(state core.AppState, gameID string) (core.Game, core.CloudflareAccount, error) {
+func findGameAndAccount(state core.AppState, gameID string) (core.Game, core.StorageAccount, error) {
 	for _, game := range state.Games {
 		if game.ID != gameID {
 			continue
 		}
 
 		if strings.TrimSpace(game.StorageAccountID) != "" {
-			for _, account := range state.Accounts {
-				if account.ID == game.StorageAccountID {
-					return game, account, nil
-				}
+			account, err := findUsableStorageAccount(state, game.StorageAccountID)
+			if err != nil {
+				return game, core.StorageAccount{}, fmt.Errorf("游戏 %s 引用的 WebDAV 连接 %s 不可用: %w", game.Name, strings.TrimSpace(game.StorageAccountID), err)
 			}
+			return game, account, nil
 		}
 
 		for _, account := range state.Accounts {
@@ -3833,40 +4181,43 @@ func findGameAndAccount(state core.AppState, gameID string) (core.Game, core.Clo
 				return game, account, nil
 			}
 		}
-		if len(state.Accounts) > 0 {
-			return game, state.Accounts[0], nil
+		return core.Game{}, core.StorageAccount{}, errors.New(msgNoUsableStorageAccount)
+	}
+
+	return core.Game{}, core.StorageAccount{}, errors.New(msgGameNotFound)
+}
+
+// findUsableStorageAccount resolves an explicitly recorded object route. An
+// explicit route is authoritative: a missing, disabled, or incomplete
+// account must fail rather than silently switching to another account.
+func findUsableStorageAccount(state core.AppState, accountID string) (core.StorageAccount, error) {
+	accountID = strings.TrimSpace(accountID)
+	if accountID == "" {
+		return core.StorageAccount{}, errors.New(msgNoUsableStorageAccount)
+	}
+	for _, account := range state.Accounts {
+		if strings.TrimSpace(account.ID) != accountID {
+			continue
 		}
-		return core.Game{}, core.CloudflareAccount{}, errors.New(msgNoUsableCloudflareAccount)
+		if !hasUsableObjectAccount(account) {
+			return core.StorageAccount{}, fmt.Errorf("WebDAV 连接 %s 已停用或配置不完整", accountID)
+		}
+		return account, nil
 	}
-
-	return core.Game{}, core.CloudflareAccount{}, errors.New(msgGameNotFound)
+	return core.StorageAccount{}, fmt.Errorf("WebDAV 连接 %s 不存在", accountID)
 }
 
-func hasR2Credentials(account core.CloudflareAccount) bool {
-	return strings.TrimSpace(account.AccountID) != "" &&
-		strings.TrimSpace(account.R2Bucket) != "" &&
-		strings.TrimSpace(account.R2AccessKeyID) != "" &&
-		strings.TrimSpace(account.R2SecretAccessKey) != ""
+func hasObjectCredentials(account core.StorageAccount) bool {
+	return strings.TrimSpace(account.WebdavURL) != "" &&
+		strings.TrimSpace(account.WebdavUsername) != "" &&
+		strings.TrimSpace(account.WebdavPassword) != ""
 }
 
-func hasUsableR2Account(account core.CloudflareAccount) bool {
-	return account.Enabled && hasR2Credentials(account)
-}
-
-func hasObjectCredentials(account core.CloudflareAccount) bool {
-	if core.AccountProvider(account) == core.ProviderWebdav {
-		return strings.TrimSpace(account.WebdavURL) != "" &&
-			strings.TrimSpace(account.WebdavUsername) != "" &&
-			strings.TrimSpace(account.WebdavPassword) != ""
-	}
-	return hasR2Credentials(account)
-}
-
-func hasUsableObjectAccount(account core.CloudflareAccount) bool {
+func hasUsableObjectAccount(account core.StorageAccount) bool {
 	return account.Enabled && hasObjectCredentials(account)
 }
 
-func appendUniqueAccount(accounts []core.CloudflareAccount, seen map[string]bool, account core.CloudflareAccount) []core.CloudflareAccount {
+func appendUniqueAccount(accounts []core.StorageAccount, seen map[string]bool, account core.StorageAccount) []core.StorageAccount {
 	if strings.TrimSpace(account.ID) == "" || seen[account.ID] || !hasUsableObjectAccount(account) {
 		return accounts
 	}
@@ -3874,8 +4225,8 @@ func appendUniqueAccount(accounts []core.CloudflareAccount, seen map[string]bool
 	return append(accounts, account)
 }
 
-func writableObjectAccounts(state core.AppState) []core.CloudflareAccount {
-	ordered := make([]core.CloudflareAccount, 0, len(state.Accounts))
+func writableObjectAccounts(state core.AppState) []core.StorageAccount {
+	ordered := make([]core.StorageAccount, 0, len(state.Accounts))
 	seen := make(map[string]bool, len(state.Accounts))
 	for _, account := range state.Accounts {
 		if account.IsPrimary {
@@ -3888,21 +4239,26 @@ func writableObjectAccounts(state core.AppState) []core.CloudflareAccount {
 	return ordered
 }
 
-func canonicalBackupAccounts(state core.AppState) []core.CloudflareAccount {
+func canonicalBackupAccounts(state core.AppState) []core.StorageAccount {
 	return writableObjectAccounts(state)
 }
 
-func referencedBackupAccounts(state core.AppState, game core.Game) []core.CloudflareAccount {
+func referencedBackupAccounts(state core.AppState, game core.Game) []core.StorageAccount {
 	ordered := writableObjectAccounts(state)
 	seen := make(map[string]bool, len(state.Accounts))
 	for _, account := range ordered {
 		seen[account.ID] = true
 	}
-	lookup := make(map[string]core.CloudflareAccount, len(state.Accounts))
+	lookup := make(map[string]core.StorageAccount, len(state.Accounts))
 	for _, account := range state.Accounts {
 		lookup[account.ID] = account
 	}
 	for _, record := range game.BackupRegistry {
+		status := strings.TrimSpace(record.Status)
+		if record.DeletedAt != nil && !record.PendingDelete &&
+			status != core.BackupStatusPendingDelete && status != core.BackupStatusDeleteFailed {
+			continue
+		}
 		accountID := strings.TrimSpace(record.AccountID)
 		account, ok := lookup[accountID]
 		if !ok || accountID == "" || seen[accountID] || !hasObjectCredentials(account) {
@@ -3914,65 +4270,61 @@ func referencedBackupAccounts(state core.AppState, game core.Game) []core.Cloudf
 	return ordered
 }
 
-func orderedBackupAccounts(state core.AppState, game core.Game, backupType string) []core.CloudflareAccount {
-	lookup := make(map[string]core.CloudflareAccount, len(state.Accounts))
+func orderedBackupAccounts(state core.AppState, game core.Game, backupType string) []core.StorageAccount {
+	lookup := make(map[string]core.StorageAccount, len(state.Accounts))
 	for _, account := range state.Accounts {
 		lookup[account.ID] = account
 	}
-	canonical := writableObjectAccounts(state)
+	explicitAccount := func(accountID string) []core.StorageAccount {
+		accountID = strings.TrimSpace(accountID)
+		if accountID == "" {
+			return nil
+		}
+		account, ok := lookup[accountID]
+		if !ok || !hasUsableObjectAccount(account) {
+			return []core.StorageAccount{}
+		}
+		return []core.StorageAccount{account}
+	}
 	if strings.EqualFold(strings.TrimSpace(backupType), "auto") {
-		if accountID := strings.TrimSpace(game.AutoBackupAccountID); accountID != "" {
-			if account, ok := lookup[accountID]; ok && hasUsableObjectAccount(account) {
-				return []core.CloudflareAccount{account}
-			}
+		if strings.TrimSpace(game.AutoBackupAccountID) != "" {
+			return explicitAccount(game.AutoBackupAccountID)
 		}
-		if accountID := strings.TrimSpace(game.StorageAccountID); accountID != "" {
-			if account, ok := lookup[accountID]; ok && hasUsableObjectAccount(account) {
-				ordered := []core.CloudflareAccount{account}
-				for _, candidate := range canonical {
-					if candidate.ID == account.ID {
-						continue
-					}
-					ordered = append(ordered, candidate)
-				}
-				return ordered
-			}
+		if strings.TrimSpace(game.StorageAccountID) != "" {
+			return explicitAccount(game.StorageAccountID)
 		}
-		return canonical
+	} else {
+		if strings.TrimSpace(game.BackupStorageAccountID) != "" {
+			return explicitAccount(game.BackupStorageAccountID)
+		}
+		if strings.TrimSpace(game.StorageAccountID) != "" {
+			return explicitAccount(game.StorageAccountID)
+		}
 	}
-	return canonical
+	return writableObjectAccounts(state)
 }
 
-// newCatalogStore 按账号 provider 构造目录存储：cloudflare→D1，webdav→WebdavClient
-func newCatalogStore(account core.CloudflareAccount) (core.CatalogStore, error) {
-	if core.AccountProvider(account) == core.ProviderWebdav {
-		client, err := core.NewWebdavClient(account)
-		if err != nil {
-			return nil, err
-		}
-		return client, nil
+// newCatalogStore constructs the only production catalog backend.
+func newCatalogStore(account core.StorageAccount) (core.CatalogStore, error) {
+	client, err := core.NewWebdavClient(account)
+	if err != nil {
+		return nil, err
 	}
-	return core.NewD1Client(account), nil
+	return client, nil
 }
 
-// newObjectStore 按账号 provider 构造对象存储：cloudflare→R2，webdav→WebdavClient
-func newObjectStore(ctx context.Context, account core.CloudflareAccount) (core.ObjectStore, error) {
-	if core.AccountProvider(account) == core.ProviderWebdav {
-		client, err := core.NewWebdavClient(account)
-		if err != nil {
-			return nil, err
-		}
-		return client, nil
+// newObjectStore constructs the only production object backend.
+func newObjectStore(_ context.Context, account core.StorageAccount) (core.ObjectStore, error) {
+	client, err := core.NewWebdavClient(account)
+	if err != nil {
+		return nil, err
 	}
-	return core.NewR2Client(ctx, account)
+	return client, nil
 }
 
-// newSplitStorageGateway 目录走主账号、对象走存档账号；纯 cloudflare 组合沿用
-// 原 NewSplitCloudflareGateway 的配置完整性校验，混合 provider 时按各自分支构造
-func newSplitStorageGateway(ctx context.Context, metadataAccount core.CloudflareAccount, storageAccount core.CloudflareAccount) (*core.StorageGateway, error) {
-	if core.AccountProvider(metadataAccount) == core.ProviderCloudflare && core.AccountProvider(storageAccount) == core.ProviderCloudflare {
-		return core.NewSplitCloudflareGateway(ctx, metadataAccount, storageAccount)
-	}
+// newSplitStorageGateway routes catalog operations through the primary
+// connection and object operations through the account recorded by the game.
+func newSplitStorageGateway(ctx context.Context, metadataAccount core.StorageAccount, storageAccount core.StorageAccount) (*core.StorageGateway, error) {
 	catalog, err := newCatalogStore(metadataAccount)
 	if err != nil {
 		return nil, err
@@ -3984,80 +4336,48 @@ func newSplitStorageGateway(ctx context.Context, metadataAccount core.Cloudflare
 	return &core.StorageGateway{Catalog: catalog, Objects: objects}, nil
 }
 
-// verifyStorageAccount 按 provider 分支调用对应的账号验证
-func verifyStorageAccount(ctx context.Context, account core.CloudflareAccount) (core.CloudflareAccount, error) {
-	if core.AccountProvider(account) == core.ProviderWebdav {
-		return core.VerifyWebdavAccount(ctx, account)
-	}
-	return core.VerifyCloudflareAccount(ctx, account)
+func verifyStorageAccount(ctx context.Context, account core.StorageAccount) (core.StorageAccount, error) {
+	return core.VerifyWebdavAccount(ctx, account)
 }
 
 func (a *App) getBackupGateways(ctx context.Context, game core.Game) (map[string]*core.StorageGateway, error) {
 	state := a.store.Snapshot()
-	primaryAccount, err := findPrimaryAccount(state)
-	if err != nil {
-		return nil, err
-	}
 	gateways := make(map[string]*core.StorageGateway)
 	var failures []string
 	for _, account := range referencedBackupAccounts(state, game) {
-		gateway, gatewayErr := newSplitStorageGateway(ctx, primaryAccount, account)
+		// Backup listing, restore, and deletion use only the object store. Build
+		// that side directly so a disabled historical route can still be read or
+		// cleaned up without treating it as the active catalog connection.
+		objects, gatewayErr := a.objectStoreFor(ctx, account)
 		if gatewayErr != nil {
+			gateways[account.ID] = nil
 			failures = append(failures, fmt.Sprintf("%s: %v", account.Name, gatewayErr))
 			continue
 		}
-		gateways[account.ID] = gateway
+		gateways[account.ID] = &core.StorageGateway{Objects: objects}
 	}
-	if len(gateways) == 0 && len(failures) > 0 {
-		return nil, fmt.Errorf(msgNoBackupGateways, strings.Join(failures, "; "))
+	if len(failures) > 0 {
+		return gateways, fmt.Errorf(msgNoBackupGateways, strings.Join(failures, "; "))
 	}
 	return gateways, nil
 }
 
-func (a *App) selectBackupStorageAccount(ctx context.Context, game core.Game, backupType string, backupSize int64) (core.CloudflareAccount, error) {
+func (a *App) selectBackupStorageAccount(ctx context.Context, game core.Game, backupType string, _ int64) (core.StorageAccount, error) {
 	state := a.store.Snapshot()
 	candidates := orderedBackupAccounts(state, game, backupType)
 	if len(candidates) == 0 {
-		return core.CloudflareAccount{}, errors.New(msgNoBackupAccounts)
-	}
-	maxUsage := r2FreeTierStorageBytes - backupRoutingReserveBytes
-	if maxUsage < 0 {
-		maxUsage = r2FreeTierStorageBytes
+		return core.StorageAccount{}, errors.New(msgNoBackupAccounts)
 	}
 	var failures []string
 	for _, account := range candidates {
-		objects, err := newObjectStore(ctx, account)
+		_, err := a.objectStoreFor(ctx, account)
 		if err != nil {
 			failures = append(failures, fmt.Sprintf("%s: %v", account.Name, err))
 			continue
 		}
-		usedBytes, err := objects.FetchAccountUsageBytes(ctx)
-		if err != nil {
-			failures = append(failures, fmt.Sprintf("%s: %v", account.Name, err))
-			continue
-		}
-		if core.AccountProvider(account) == core.ProviderWebdav || usedBytes+backupSize <= maxUsage {
-			account.UsedBytes = usedBytes
-			return account, nil
-		}
+		return account, nil
 	}
-	if len(failures) == len(candidates) && len(failures) > 0 {
-		return core.CloudflareAccount{}, fmt.Errorf(msgFetchBackupUsageFailed, strings.Join(failures, "; "))
-	}
-	return core.CloudflareAccount{}, fmt.Errorf(msgBackupStorageNearLimit, formatBytes(backupSize))
-}
-
-func formatBytes(value int64) string {
-	const unit = 1024
-	if value < unit {
-		return fmt.Sprintf("%d B", value)
-	}
-	div, exp := int64(unit), 0
-	for n := value / unit; n >= unit; n /= unit {
-		div *= unit
-		exp++
-	}
-	return fmt.Sprintf("%.1f %ciB", float64(value)/float64(div), "KMGTPE"[exp])
+	return core.StorageAccount{}, fmt.Errorf(msgNoBackupGateways, strings.Join(failures, "; "))
 }
 
 func canonicalBackupRecordName(backupType string, requestedName string) string {
@@ -4080,14 +4400,15 @@ func defaultBackupRecordName(backupType string, requestedName string) string {
 	return "手动存档"
 }
 
-// cleanupOlderAutoBackupArtifacts 在新的 auto 备份进入 ready 后，清理注册表中更旧的
-// auto 记录及其本地 zip；他机产生的更新记录与带删除意图的记录保留（M9）。
-func cleanupOlderAutoBackupArtifacts(game *core.Game, newRecord core.BackupRecord, dataDir string) {
+// cleanupOlderAutoBackupArtifacts 在新的 auto 备份进入 ready 后，将本机更旧记录
+// 转为隐藏墓碑并返回待删除 ID；远端对象成功删除前保留本地 ZIP（M9）。
+func cleanupOlderAutoBackupArtifacts(game *core.Game, newRecord core.BackupRecord, dataDir string) []string {
 	if game == nil {
-		return
+		return nil
 	}
 	newBackupID := core.BackupRecordID(newRecord)
-	nextRegistry := make([]core.BackupRecord, 0, len(game.BackupRegistry))
+	queued := make([]string, 0)
+	now := time.Now().UTC()
 	for _, existing := range game.BackupRegistry {
 		record := normalizeBackupRecord(existing)
 		removable := strings.EqualFold(record.Type, "auto") &&
@@ -4098,19 +4419,31 @@ func cleanupOlderAutoBackupArtifacts(game *core.Game, newRecord core.BackupRecor
 			record.Status != core.BackupStatusDeleteFailed &&
 			!backupRecordIsNewer(record, newRecord)
 		if removable {
-			_ = os.Remove(core.BackupLocalPathForRecord(dataDir, game.ID, record))
-			continue
+			record.DeletedAt = &now
+			record.Status = core.BackupStatusPendingDelete
+			record.PendingDelete = true
+			record.RetryCount = 0
+			record.NextRetryAt = nil
+			record.DeleteRetryAt = nil
+			record.LastError = ""
+			record.LastDeleteError = ""
+			upsertBackupRecord(game, record)
+			queued = append(queued, core.BackupRecordID(record))
 		}
-		nextRegistry = append(nextRegistry, existing)
 	}
-	game.BackupRegistry = nextRegistry
 	rebuildBackupCompatFields(game)
+	return queued
 }
 
 func (a *App) persistBackupRoute(game core.Game, backup core.Backup, accountID string) error {
 	if strings.TrimSpace(accountID) == "" {
 		return nil
 	}
+	latest, err := findManagedGame(a.store.Snapshot(), game.ID)
+	if err != nil {
+		return err
+	}
+	game = latest
 	backup.Name = defaultBackupRecordName(backup.Type, backup.Name)
 	if strings.TrimSpace(backup.SourceDeviceID) == "" {
 		backup.SourceDeviceID = strings.TrimSpace(a.store.Snapshot().Device.ID)
@@ -4130,10 +4463,11 @@ func (a *App) persistBackupRoute(game core.Game, backup core.Backup, accountID s
 	if record.ObjectKey == "" {
 		record.ObjectKey = core.BackupObjectKeyForRecord(game.ID, record)
 	}
+	queuedDeletes := []string(nil)
 	if backup.Type == "auto" {
 		game.AutoBackupAccountID = accountID
 		// 旧 auto 记录不在此处清除（M9）：仅在新记录 ready 后清理更旧的
-		cleanupOlderAutoBackupArtifacts(&game, record, a.store.DataDir())
+		queuedDeletes = cleanupOlderAutoBackupArtifacts(&game, record, a.store.DataDir())
 	}
 	upsertBackupRecord(&game, record)
 	if backup.Type != "auto" {
@@ -4144,6 +4478,12 @@ func (a *App) persistBackupRoute(game core.Game, backup core.Backup, accountID s
 	}
 	a.queueRemoteCatalogSync("backup route update")
 	a.emitStateUpdated()
+	if len(queuedDeletes) > 0 {
+		a.startBackupDeleteWorker()
+	}
+	for _, backupID := range queuedDeletes {
+		a.enqueueBackupDelete(queuedBackupDelete{GameID: game.ID, BackupID: backupID})
+	}
 	return nil
 }
 
@@ -4151,6 +4491,11 @@ func (a *App) uploadBackupToCloud(ctx context.Context, game core.Game, backup *c
 	if backup == nil {
 		return nil
 	}
+	latest, err := findManagedGame(a.store.Snapshot(), game.ID)
+	if err != nil {
+		return err
+	}
+	game = latest
 	account, err := a.selectBackupStorageAccount(ctx, game, backup.Type, backup.Size)
 	if err != nil {
 		return fmt.Errorf(msgLocalBackupRetained, err, filepath.Join(a.store.DataDir(), "backups", game.ID, backup.Filename))
@@ -4170,16 +4515,17 @@ func (a *App) uploadBackupToCloud(ctx context.Context, game core.Game, backup *c
 	if err := gateway.Objects.PutObjectFromFile(ctx, remoteKey, localPath); err != nil {
 		return fmt.Errorf(msgUploadBackupFailed, err)
 	}
-	if backup.Type == "auto" {
-		bm := core.NewBackupManager(a.engine)
-		bm.CleanupCloudAutoBackups(ctx, gateway, game.ID, backup.SourceDeviceID, backup.Filename)
-	}
 	backup.StorageAccountID = account.ID
 	backup.ObjectKey = remoteKey
 	return a.persistBackupRoute(game, *backup, account.ID)
 }
 
 func (a *App) persistBackupRecord(game core.Game, backup core.Backup, accountID string, status string, lastError string) (*core.Backup, error) {
+	latest, err := findManagedGame(a.store.Snapshot(), game.ID)
+	if err != nil {
+		return nil, err
+	}
+	game = latest
 	backup.Name = canonicalBackupRecordName(backup.Type, backup.Name)
 	if strings.TrimSpace(backup.SourceDeviceID) == "" {
 		backup.SourceDeviceID = strings.TrimSpace(a.store.Snapshot().Device.ID)
@@ -4229,6 +4575,11 @@ func (a *App) persistBackupRecord(game core.Game, backup core.Backup, accountID 
 }
 
 func (a *App) queueBackupUploadForGame(game core.Game, backup core.Backup) (*core.Backup, error) {
+	latest, err := findManagedGame(a.store.Snapshot(), game.ID)
+	if err != nil {
+		return nil, err
+	}
+	game = latest
 	if strings.TrimSpace(backup.SourceDeviceID) == "" {
 		backup.SourceDeviceID = strings.TrimSpace(a.store.Snapshot().Device.ID)
 	}
@@ -4249,21 +4600,23 @@ func (a *App) queueBackupUploadForGame(game core.Game, backup core.Backup) (*cor
 	return savedBackup, nil
 }
 
-func findPrimaryAccount(state core.AppState) (core.CloudflareAccount, error) {
+func findPrimaryAccount(state core.AppState) (core.StorageAccount, error) {
 	for _, account := range state.Accounts {
-		if account.IsPrimary {
+		if account.IsPrimary && hasUsableObjectAccount(account) && !accountRetiredByTombstone(state, account) {
 			return account, nil
 		}
 	}
 	for _, account := range state.Accounts {
-		if account.Enabled {
+		if hasUsableObjectAccount(account) && !accountRetiredByTombstone(state, account) {
 			return account, nil
 		}
 	}
-	if len(state.Accounts) > 0 {
-		return state.Accounts[0], nil
-	}
-	return core.CloudflareAccount{}, errors.New(msgPrimaryAccountNotConfigured)
+	return core.StorageAccount{}, errors.New(msgPrimaryAccountNotConfigured)
+}
+
+func accountRetiredByTombstone(state core.AppState, account core.StorageAccount) bool {
+	deletedAt, deleted := state.Tombstones.Accounts[strings.TrimSpace(account.ID)]
+	return deleted && !deletedAt.IsZero() && !account.CatalogUpdatedAt.After(deletedAt)
 }
 
 func findGame(state core.AppState, gameID string) (core.Game, error) {
@@ -4277,8 +4630,11 @@ func findGame(state core.AppState, gameID string) (core.Game, error) {
 
 func (a *App) getGatewayForGame(ctx context.Context, gameID string) (*core.StorageGateway, error) {
 	state := a.store.Snapshot()
-	_, storageAccount, err := findGameAndAccount(state, gameID)
+	game, storageAccount, err := findGameAndAccount(state, gameID)
 	if err != nil {
+		return nil, err
+	}
+	if err := requireManagedGame(game); err != nil {
 		return nil, err
 	}
 	primaryAccount, err := findPrimaryAccount(state)
@@ -4292,14 +4648,17 @@ func (a *App) LaunchAndMonitorGame(gameID string) error {
 	if err := a.ensureReady(); err != nil {
 		return err
 	}
+	unlock := a.lockGameSync(gameID)
 	state := a.store.Snapshot()
-	game, err := findGame(state, gameID)
+	game, err := findManagedGame(state, gameID)
 	if err != nil {
+		unlock()
 		return err
 	}
 
 	pm := core.NewProcessMonitor()
 	a.markGameRunning(gameID, true)
+	unlock()
 
 	onStart := func(pid int32) {
 		a.emitRuntimeEvent("game:started", gameID)
@@ -4334,7 +4693,7 @@ func (a *App) GetGameBackups(gameID string) (core.BackupListResult, error) {
 		return core.BackupListResult{}, err
 	}
 	defer finish()
-	game, err := findGame(a.store.Snapshot(), gameID)
+	game, err := findManagedGame(a.store.Snapshot(), gameID)
 	if err != nil {
 		return core.BackupListResult{}, err
 	}
@@ -4347,19 +4706,26 @@ func (a *App) GetGameBackups(gameID string) (core.BackupListResult, error) {
 	if gatewayErr != nil {
 		result.Partial = true
 		if result.Message == "" {
-			result.Message = "部分备份桶读取失败，列表可能不完整"
+			result.Message = "部分备份存储读取失败，列表可能不完整"
 		}
 		if len(result.FailedAccounts) == 0 {
 			for _, account := range referencedBackupAccounts(a.store.Snapshot(), game) {
 				result.FailedAccounts = append(result.FailedAccounts, account.ID)
 			}
 		}
-		if len(result.Backups) == 0 {
+		hasUsableGateway := false
+		for _, gateway := range gateways {
+			if gateway != nil && gateway.Objects != nil {
+				hasUsableGateway = true
+				break
+			}
+		}
+		if len(result.Backups) == 0 && !hasUsableGateway {
 			return result, gatewayErr
 		}
 	}
 	if result.Partial && result.Message == "" {
-		result.Message = "部分备份桶读取失败，列表可能不完整"
+		result.Message = "部分备份存储读取失败，列表可能不完整"
 	}
 	return result, nil
 }
@@ -4374,11 +4740,18 @@ func (a *App) CreateGameBackup(gameID string, backupType string, name string) (*
 	}
 	defer finish()
 	state := a.store.Snapshot()
-	game, err := findGame(state, gameID)
+	game, err := findManagedGame(state, gameID)
 	if err != nil {
 		return nil, err
 	}
 	bm := core.NewBackupManager(a.engine)
+	unlock := a.lockGameSync(gameID)
+	defer unlock()
+	latest, latestErr := findManagedGame(a.store.Snapshot(), gameID)
+	if latestErr != nil {
+		return nil, latestErr
+	}
+	game = latest
 	backup, err := bm.CreateBackup(a.ctx, game, backupType, name, state.Device.ID, a.store.DataDir(), nil)
 	if err != nil {
 		return nil, err
@@ -4396,7 +4769,7 @@ func (a *App) RestoreGameBackup(gameID string, backupID string) error {
 	}
 	defer finish()
 	state := a.store.Snapshot()
-	game, err := findGame(state, gameID)
+	game, err := findManagedGame(state, gameID)
 	if err != nil {
 		return err
 	}
@@ -4409,13 +4782,25 @@ func (a *App) RestoreGameBackup(gameID string, backupID string) error {
 	if gatewayErr != nil {
 		if localPath := core.ExistingBackupLocalPathForRecord(a.store.DataDir(), game.ID, record); strings.TrimSpace(localPath) != "" {
 			if _, statErr := os.Stat(localPath); statErr != nil {
-				return gatewayErr
+				routedAccountID := strings.TrimSpace(record.AccountID)
+				if routedAccountID == "" || gateways[routedAccountID] == nil || gateways[routedAccountID].Objects == nil {
+					return gatewayErr
+				}
 			}
 		}
 	}
 	// 覆盖存档目录期间与同步互斥（M7）
 	unlock := a.lockGameSync(gameID)
 	defer unlock()
+	game, err = findManagedGame(a.store.Snapshot(), gameID)
+	if err != nil {
+		return err
+	}
+	record, _, ok = findBackupRecord(game, backupID)
+	if !ok {
+		return fmt.Errorf("backup %s not found", backupID)
+	}
+	record = normalizeBackupRecord(record)
 	bm := core.NewBackupManager(a.engine)
 	if err := bm.RestoreBackup(a.ctx, game, backupID, a.store.DataDir(), gateways); err != nil {
 		return err
@@ -4435,6 +4820,66 @@ func (a *App) RestoreGameBackup(gameID string, backupID string) error {
 	return nil
 }
 
+// CleanupUnavailableGameBackup removes only a stale backup registry entry.
+// It deliberately performs a fresh availability check and never deletes a
+// local file or a remote object.
+func (a *App) CleanupUnavailableGameBackup(gameID string, backupID string) error {
+	if err := a.ensureReady(); err != nil {
+		return err
+	}
+	finish, err := a.beginRemoteOperation()
+	if err != nil {
+		return err
+	}
+	defer finish()
+	unlock := a.lockGameSync(gameID)
+	defer unlock()
+
+	game, err := findManagedGame(a.store.Snapshot(), gameID)
+	if err != nil {
+		return err
+	}
+	record, _, ok := findBackupRecord(game, backupID)
+	if !ok || record.DeletedAt != nil {
+		return fmt.Errorf("backup %s not found", backupID)
+	}
+
+	ctx := a.syncContext()
+	gateways, gatewayErr := a.getBackupGateways(ctx, game)
+	result, err := core.NewBackupManager(a.engine).GetBackups(ctx, game, a.store.DataDir(), gateways)
+	if err != nil {
+		return err
+	}
+	availability := core.BackupAvailabilityUnknown
+	for _, backup := range result.Backups {
+		if backup.ID == backupID {
+			availability = backup.Availability
+			break
+		}
+	}
+	switch availability {
+	case core.BackupAvailabilityAvailable:
+		return errors.New("备份文件仍然存在，无法仅清理记录")
+	}
+	if gatewayErr != nil {
+		routedAccountID := strings.TrimSpace(record.AccountID)
+		if routedAccountID == "" {
+			return fmt.Errorf("云端状态未知，无法安全清理备份记录: %w", gatewayErr)
+		}
+	}
+	targetFailed := false
+	for _, accountID := range result.FailedAccounts {
+		if strings.TrimSpace(accountID) == strings.TrimSpace(record.AccountID) {
+			targetFailed = true
+			break
+		}
+	}
+	if availability != core.BackupAvailabilityUnavailable || targetFailed || (strings.TrimSpace(record.AccountID) == "" && result.Partial) {
+		return errors.New("云端状态未知，无法安全清理备份记录")
+	}
+	return a.finalizeBackupDeletion(game, normalizeBackupRecord(record))
+}
+
 func (a *App) DeleteGameBackup(gameID string, backupID string) error {
 	if err := a.ensureReady(); err != nil {
 		return err
@@ -4444,7 +4889,9 @@ func (a *App) DeleteGameBackup(gameID string, backupID string) error {
 		return err
 	}
 	defer finish()
-	game, err := findGame(a.store.Snapshot(), gameID)
+	unlock := a.lockGameSync(gameID)
+	defer unlock()
+	game, err := findManagedGame(a.store.Snapshot(), gameID)
 	if err != nil {
 		return err
 	}
@@ -4456,11 +4903,17 @@ func (a *App) DeleteGameBackup(gameID string, backupID string) error {
 	if record.Status == core.BackupStatusPendingDelete {
 		return nil
 	}
+	if record.DeletedAt == nil {
+		now := time.Now().UTC()
+		record.DeletedAt = &now
+	}
 	record.Status = core.BackupStatusPendingDelete
 	record.PendingDelete = true
 	record.LastError = ""
 	record.LastDeleteError = ""
 	record.DeleteRetryAt = nil
+	record.RetryCount = 0
+	record.NextRetryAt = nil
 	upsertBackupRecord(&game, record)
 	if _, err := a.store.UpsertGame(game); err != nil {
 		return err
