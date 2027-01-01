@@ -92,8 +92,20 @@ api.onEvent = (topic, handler) => {
 
 api.window = {
   minimise: () => window.runtime?.WindowMinimise?.(),
-  toggleMaximise: () => window.runtime?.WindowToggleMaximise?.(),
-  isMaximised: () => window.runtime?.WindowIsMaximised?.() ?? Promise.resolve(false),
+  async toggleMaximise() {
+    const rt = window.runtime;
+    if (!await rt?.WindowIsFullscreen?.()) return rt?.WindowToggleMaximise?.();
+    rt.WindowUnfullscreen?.();
+    // On Windows a maximised window can also match the monitor bounds.
+    if (await rt.WindowIsMaximised?.()) rt.WindowUnmaximise?.();
+    if (await rt.WindowIsFullscreen?.() && !await rt.WindowIsMaximised?.()) {
+      rt.WindowSetSize?.(1500, 960);
+      rt.WindowCenter?.();
+    }
+  },
+  async isMaximised() {
+    return Boolean(await window.runtime?.WindowIsMaximised?.() || await window.runtime?.WindowIsFullscreen?.());
+  },
   hide: () => window.runtime?.WindowHide?.(),
 };
 

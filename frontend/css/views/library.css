@@ -176,7 +176,7 @@
 
 .lib-card-cover {
   position: relative;
-  aspect-ratio: 3 / 4;
+  aspect-ratio: 2 / 3;
 }
 
 .lib-card-cover .cover {
@@ -341,11 +341,6 @@
 .lib-mode-overlay-hover .lib-card,
 .lib-mode-overlay-persistent .lib-card {
   align-self: start;
-}
-
-.lib-mode-overlay-hover .lib-card-cover,
-.lib-mode-overlay-persistent .lib-card-cover {
-  aspect-ratio: 7 / 10;
 }
 
 .lib-mode-overlay-hover .lib-card-cover .cover img,

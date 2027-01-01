@@ -85,6 +85,20 @@ body::after {
   background-image: var(--paper-grain);
 }
 
+.session-report {
+  position: relative;
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 8px 24px;
+  background: var(--indigo-soft);
+  border-bottom: 1px solid var(--line-faint);
+}
+.session-report span { flex: 1; overflow-wrap: anywhere; white-space: pre-line; max-height: 7em; overflow: auto; }
+.session-report button { color: var(--indigo-ink); padding: 6px 4px; }
+.session-report button:hover { text-decoration: underline; }
+
 @keyframes wash-drift {
   from {
     transform: translate3d(0, 0, 0) scale(1);

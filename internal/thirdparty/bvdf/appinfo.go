@@ -48,6 +48,8 @@ func ParseAppTypes(data []byte) (map[uint32]string, error) {
 	var stringTable []string
 
 	switch magic {
+	case AppInfoMagic42:
+		return parseShard(data)
 	case AppInfoMagic40:
 	case AppInfoMagic41:
 		if len(data) < 16 {

@@ -19,7 +19,7 @@ const (
 	msgSteamAppIDRequired        = "Steam AppID 不能为空"
 	msgSteamGameNotInstalled     = "未在本机 Steam 库中找到该游戏"
 	msgSteamExecutableRequired   = "请选择启动文件"
-	msgSteamExecutableInvalid    = "启动文件必须是游戏安装目录内存在的 .exe 文件"
+	msgSteamExecutableInvalid    = "请选择游戏安装目录内有效的启动文件"
 	msgSteamSavePathRequired     = "请选择存档目录"
 	msgSteamSavePathInvalid      = "存档目录不存在、不是目录或无法读取"
 	msgSteamAccountRequired      = "启用同步时请选择有效账号"
@@ -81,7 +81,21 @@ func (a *App) ResolveSteamSaveDirectoryHint(appID string) (string, error) {
 	if appID == "" {
 		return "", errors.New(msgSteamAppIDRequired)
 	}
-	return a.steamBackend().ResolveSteamSaveDirectoryHint(a.syncContext(), appID)
+	hint, err := a.steamBackend().ResolveSteamSaveDirectoryHint(a.syncContext(), appID)
+	if err != nil || hint != "" || runtime.GOOS != "linux" {
+		return hint, err
+	}
+	found, err := a.steamBackend().Discover(a.syncContext(), nil)
+	if err != nil {
+		return "", err
+	}
+	if item, ok := findSteamDiscoveryItem(found.Items, appID); ok {
+		prefix := filepath.Join(filepath.Dir(filepath.Dir(item.InstallDir)), "compatdata", item.AppID, "pfx", "drive_c", "users", "steamuser")
+		if info, err := os.Stat(prefix); err == nil && info.IsDir() {
+			return prefix, nil
+		}
+	}
+	return "", nil
 }
 
 func (a *App) ManageSteamGame(request ManageSteamGameRequest) (core.DashboardSnapshot, error) {
@@ -144,6 +158,9 @@ func (a *App) ManageSteamGame(request ManageSteamGameRequest) (core.DashboardSna
 		return core.DashboardSnapshot{}, err
 	}
 	savePath, err := validateSteamSaveDirectory(request.SavePath)
+	if err == nil && runtime.GOOS == "linux" {
+		savePath, err = core.PortableSaveDirectory(savePath, a.store.DataDir())
+	}
 	if err != nil {
 		return core.DashboardSnapshot{}, err
 	}
@@ -426,7 +443,7 @@ func validateSteamExecutable(path string, installDir string) (string, error) {
 		return "", errors.New(msgSteamExecutableRequired)
 	}
 	absolute, err := filepath.Abs(path)
-	if err != nil || !strings.EqualFold(filepath.Ext(absolute), ".exe") || !pathWithinDirectory(absolute, installDir) {
+	if err != nil || !steam.IsGameExecutable(absolute) || !pathWithinDirectory(absolute, installDir) {
 		return "", errors.New(msgSteamExecutableInvalid)
 	}
 	info, err := os.Stat(absolute)

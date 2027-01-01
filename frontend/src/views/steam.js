@@ -37,6 +37,7 @@ function safeId(value) {
 export function mount(root, ctx) {
   const { store, api, ui, router } = ctx;
   const { h, icon, iconEl, fmtBytes, fmtTime, toast } = ui;
+  const installSize = item => globalThis.gamesyncLinux && !item.sizeOnDisk ? "大小未知" : fmtBytes(item.sizeOnDisk);
 
   let alive = true;
   let result = null;
@@ -251,7 +252,7 @@ export function mount(root, ctx) {
         h(
           "div",
           { class: "lib-card-sub steam-card-meta" },
-          h("span", {}, fmtBytes(item.sizeOnDisk)),
+          h("span", {}, installSize(item)),
           h("span", { "aria-hidden": "true" }, "·"),
           h("span", {}, APP_TYPE_LABELS[item.appType] || APP_TYPE_LABELS.unknown),
         ),
@@ -725,7 +726,7 @@ export function mount(root, ctx) {
           "executablePath",
           "启动文件",
           executableControl,
-          "请选择一个候选项，或手动浏览安装目录中的 .exe 文件。",
+          globalThis.gamesyncLinux ? "选择 Linux 启动文件或 Proton 游戏的 .exe，启动时将通过 Steam 运行。" : "请选择一个候选项，或手动浏览安装目录中的 .exe 文件。",
           candidateSelect,
         );
         const saveField = field(
@@ -753,7 +754,7 @@ export function mount(root, ctx) {
               "div",
               { class: "steam-install-details" },
               h("strong", {}, item.name),
-              h("span", { class: "steam-install-meta" }, `${fmtBytes(item.sizeOnDisk)} · ${item.installDir}`),
+              h("span", { class: "steam-install-meta" }, `${installSize(item)} · ${item.installDir}`),
               h(
                 "div",
                 { class: "steam-app-id-row" },
@@ -990,8 +991,23 @@ export function mount(root, ctx) {
     activeDrawer = drawer;
   }
 
-  const unsubscribe = store.subscribe(render);
-  scan();
+  let lastSearch = store.select.search();
+  let lastCardMode = normalizeGameCardMode(store.select.preferences().gameCardMode);
+  const unsubscribe = store.subscribe(() => {
+    const search = store.select.search();
+    const cardMode = normalizeGameCardMode(store.select.preferences().gameCardMode);
+    // Sync progress and other background updates must not reload the cover images.
+    if (search === lastSearch && cardMode === lastCardMode) return;
+    lastSearch = search;
+    lastCardMode = cardMode;
+    render();
+  });
+  scan().then(() => {
+    if (!alive || !ctx.params?.setupAppId) return;
+    const item = result?.items.find(i => i.appId === ctx.params.setupAppId);
+    if (item) openGameDrawer(item);
+    else toast("未找到对应的 Steam 游戏，请重新扫描", "warn");
+  });
 
   return () => {
     alive = false;

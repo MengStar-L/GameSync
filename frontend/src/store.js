@@ -642,6 +642,13 @@ const actions = {
       toast("未配置启动文件，请先在详情页设置", "warn");
       return;
     }
+    const gameMode = globalThis.gamesyncGameMode && game.steamAppId;
+    if (gameMode && !conflictChoice && !await confirm({
+      message: `启动《${game.name}》将结束当前桌面会话，请先保存其他工作。游戏退出后将留在游戏模式，GameSync 会在后台完成备份和同步。`,
+      confirmText: "进入游戏模式",
+      cancelText: "取消",
+    })) return;
+    let prepared = false;
     setTaskStatus(`launch:${gameId}`, "launch", gameId, "syncing", `正在检查 ${game.name} 的启动前存档…`);
     setRuntimeStatus(gameId, { text: "启动准备中", tone: "syncing" });
     try {
@@ -657,8 +664,15 @@ const actions = {
       }
       if (result?.status === "failed") throw new Error(result?.message || "启动前同步失败");
       setTaskStatus(`launch:${gameId}`, "launch", gameId, "succeeded", result?.message || "启动前存档检查完成");
+      prepared = true;
       await api.LaunchAndMonitorGame(gameId);
     } catch (e) {
+      if (prepared && gameMode) {
+        setRuntimeStatus(gameId, null);
+        setTaskStatus(`launch:${gameId}`, "launch", gameId, "failed", errMsg(e));
+        toast(`切换失败：${errMsg(e)}`, "err");
+        return;
+      }
       const go = await confirm({
         message: `${errMsg(e)}\n继续启动将跳过本次启动前同步，是否继续？`,
         confirmText: "继续启动",
@@ -993,6 +1007,10 @@ const actions = {
 
   bindBackendEvents() {
     api.onEvent("update:check_state", (payload) => setUpdateCheckState(payload));
+    api.onEvent("steam:cancelled", id => setRuntimeStatus(id, null));
+    api.onEvent("steam:launch-options", status => {
+      toast(status === "pending" ? "Steam 退出后将自动更新游戏启动选项" : "Steam 启动选项已更新", "info");
+    });
     api.onEvent("game:started", (p) => {
       setRuntimeStatus(eventGameId(p), { text: "游戏中", tone: "playing" });
       toast("游戏已启动", "ok");
@@ -1000,6 +1018,10 @@ const actions = {
     api.onEvent("game:ended", (p) => {
       setRuntimeStatus(eventGameId(p), { text: "打包保存中", tone: "syncing" });
       toast("游戏进程已结束，时长已记录", "ok");
+    });
+    api.onEvent("game:session_error", (p) => {
+      setRuntimeStatus(eventGameId(p), { text: "时长保存失败", tone: "warn", detail: p?.error });
+      toast(`游玩时长保存失败：${p?.error || "未知错误"}`, "err");
     });
     api.onEvent("game:monitor_timeout", (p) => {
       // 进程监控超时：后端未记录时长、未做自动备份，仅清理界面挂起状态
@@ -1009,13 +1031,13 @@ const actions = {
     api.onEvent("game:backup_starting", (p) => {
       const id = eventGameId(p) || "active";
       setTaskStatus(`backup:${id}`, "backup", id, "syncing", "正在上传游戏结束备份");
-      toast("正在上传游戏结束备份", "info");
+      toast("正在创建退出备份", "info");
     });
     api.onEvent("game:backup_success", (p) => {
       const id = eventGameId(p);
       setTaskStatus(`backup:${id || "active"}`, "backup", id || "active", "succeeded", "自动游戏保存完成");
-      setRuntimeStatus(id, { text: "同步完成", tone: "success" });
-      toast("自动游戏保存完成", "ok");
+      setRuntimeStatus(id, { text: "备份已上传", tone: "success" });
+      toast("自动备份已上传", "ok");
       window.setTimeout(() => {
         if (state.runtimeStatus[id]?.tone === "success") setRuntimeStatus(id, null);
       }, 3000);

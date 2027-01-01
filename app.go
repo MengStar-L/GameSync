@@ -23,7 +23,7 @@ import (
 	"gamesync/internal/core"
 	"gamesync/internal/steam"
 
-	wailsruntime "github.com/wailsapp/wails/v2/pkg/runtime"
+	wailsruntime "gamesync/internal/desktop"
 )
 
 type App struct {
@@ -68,7 +68,7 @@ type App struct {
 	backupRetryAfterFn       func(time.Duration, func()) backgroundTimer
 	backupRetryNowFn         func() time.Time
 	backupRetryStopped       bool
-	syncCoordinatorMu        sync.Mutex
+	syncCoordinatorMu        sync.RWMutex
 	backgroundSyncMu         sync.Mutex
 	backgroundSyncTimer      backgroundTimer
 	backgroundSyncActive     bool
@@ -82,6 +82,14 @@ type App struct {
 	runningGameIDsFn         func([]core.Game) map[string]bool
 	runningGamesMu           sync.Mutex
 	runningGames             map[string]bool
+	stopSteamWatch           context.CancelFunc
+	stopLaunchService        func()
+	steamLaunchBusy          sync.Map
+	steamLaunchBlocked       sync.Map
+	steamStarted             sync.Map
+	steamRetryBusy           sync.Map
+	steamNotify              func(string, string)
+	silentStart              bool
 	updateCheckMu            sync.Mutex
 	updateCheckTimer         backgroundTimer
 	updateCheckRun           *updateCheckRun
@@ -242,6 +250,10 @@ func NewApp() *App {
 }
 
 func (a *App) startup(ctx context.Context) {
+	a.startDesktop(ctx, true)
+}
+
+func (a *App) startDesktop(ctx context.Context, automaticSync bool) {
 	a.ctx = ctx
 	if err := a.ensureReady(); err != nil {
 		wailsruntime.LogErrorf(ctx, "startup failed: %v", err)
@@ -277,8 +289,14 @@ func (a *App) startup(ctx context.Context) {
 	// 上传/删除队列为纯内存队列，重启后从注册表重入未完成任务（M9）。
 	go a.requeuePendingBackupOperations()
 	go a.verifyAccounts(false)
-	a.startBackgroundSyncScheduler()
-	a.startUpdateCheckScheduler()
+	if automaticSync {
+		a.startSteamWatch(ctx)
+		a.stopLaunchService = a.startLaunchService(ctx, true)
+		a.startBackgroundSyncScheduler()
+	}
+	if runtime.GOOS != "linux" {
+		a.startUpdateCheckScheduler()
+	}
 }
 
 func (a *App) recoverInterruptedBackupRestores() error {
@@ -329,7 +347,9 @@ func (a *App) startBackupDeleteWorker() {
 func (a *App) domReady(ctx context.Context) {
 	a.ctx = ctx
 	a.applyWindowIcon(ctx)
-	wailsruntime.WindowShow(ctx)
+	if !a.silentStart || a.tray == nil {
+		wailsruntime.WindowShow(ctx)
+	}
 	go func() {
 		time.Sleep(300 * time.Millisecond)
 		a.applyWindowIcon(ctx)
@@ -337,6 +357,12 @@ func (a *App) domReady(ctx context.Context) {
 }
 
 func (a *App) shutdown(ctx context.Context) {
+	if a.stopLaunchService != nil {
+		a.stopLaunchService()
+	}
+	if a.stopSteamWatch != nil {
+		a.stopSteamWatch()
+	}
 	a.ctx = ctx
 	a.stopBackgroundSyncScheduler()
 	a.stopUpdateCheckScheduler()
@@ -376,7 +402,9 @@ func (a *App) Bootstrap() (core.DashboardSnapshot, error) {
 	if err := a.ensureReady(); err != nil {
 		return core.DashboardSnapshot{}, err
 	}
-	go a.pullRemoteCatalogInBackground("bootstrap")
+	if !a.silentStart {
+		go a.pullRemoteCatalogInBackground("bootstrap")
+	}
 	return a.snapshot()
 }
 
@@ -812,6 +840,13 @@ func (a *App) SaveGame(game core.Game) (core.DashboardSnapshot, error) {
 		game.SteamAppID = ""
 		game.ManagementDisabled = false
 		game.SteamIntegrationUpdatedAt = time.Time{}
+	}
+	if runtime.GOOS == "linux" && game.SavePath != "" && (existing == nil || game.SavePath != existing.SavePath) {
+		path, err := core.PortableSaveDirectory(game.SavePath, a.store.DataDir())
+		if err != nil {
+			return core.DashboardSnapshot{}, err
+		}
+		game.SavePath = path
 	}
 	coverWarning, err := a.prepareAndPersistCover(&game, existing, state)
 	if err != nil {
@@ -3318,7 +3353,7 @@ func (a *App) startupWindowState() windowState {
 }
 
 func (a *App) restoreWindowState() error {
-	if a.ctx == nil {
+	if a.ctx == nil || runtime.GOOS == "linux" {
 		return nil
 	}
 
@@ -3330,7 +3365,7 @@ func (a *App) restoreWindowState() error {
 }
 
 func (a *App) saveCurrentWindowState() error {
-	if a.ctx == nil {
+	if a.ctx == nil || runtime.GOOS == "linux" {
 		return nil
 	}
 	defer func() {
@@ -3345,24 +3380,8 @@ func (a *App) saveCurrentWindowState() error {
 	}
 
 	state := a.startupWindowState()
-	if windowMetrics, ok := a.readWindowMetrics(); ok {
-		if !windowMetrics.IsMinimised {
-			if windowMetrics.Width > 0 && windowMetrics.Height > 0 {
-				state.Width = windowMetrics.Width
-				state.Height = windowMetrics.Height
-			}
-			state.X = windowMetrics.X
-			state.Y = windowMetrics.Y
-		}
-
-		switch {
-		case windowMetrics.IsFullscreen:
-			state.StartState = windowStateFullscreen
-		case windowMetrics.IsMaximised:
-			state.StartState = windowStateMaximised
-		default:
-			state.StartState = windowStateNormal
-		}
+	if metrics, ok := a.readWindowMetrics(); ok {
+		state = state.withMetrics(metrics)
 	}
 
 	a.savedWindowState = state
@@ -3399,28 +3418,6 @@ func (a *App) readWindowMetrics() (_ windowMetrics, ok bool) {
 	}
 
 	return metrics, true
-}
-
-func (a *App) startTray() error {
-	if runtime.GOOS != "windows" || a.ctx == nil || a.tray != nil {
-		return nil
-	}
-
-	iconPath := ""
-	if len(trayIconPNG) == 0 {
-		var err error
-		iconPath, err = a.resolveIconPath()
-		if err != nil {
-			return err
-		}
-	}
-
-	tray, err := newWindowsTray(a.ctx, iconPath, trayIconPNG)
-	if err != nil {
-		return err
-	}
-	a.tray = tray
-	return nil
 }
 
 func (a *App) resolveIconPath() (string, error) {
@@ -4056,52 +4053,45 @@ func (a *App) emitGameEnded(gameID string, duration time.Duration) {
 	})
 }
 
-func (a *App) handleGameSessionEnded(gameID string, duration time.Duration) {
+func (a *App) handleGameSessionEnded(gameID string, duration time.Duration) bool {
 	if err := a.ensureReady(); err != nil {
-		return
+		return false
 	}
-	finishRemote, remoteErr := a.beginRemoteOperation()
-	if remoteErr != nil {
-		wailsruntime.LogErrorf(a.ctx, "follow storage handoff after game session failed: %v", remoteErr)
-		return
+	if _, err := findManagedGame(a.store.Snapshot(), gameID); err != nil {
+		return false
 	}
-	defer finishRemote()
-	gameToUpdate, err := findManagedGame(a.store.Snapshot(), gameID)
-	if err != nil {
-		a.emitGameEnded(gameID, duration)
-		return
+	if err := a.store.RecordGamePlayTime(gameID, duration, time.Now()); err != nil {
+		a.emitRuntimeEvent("game:session_error", map[string]string{"id": gameID, "error": err.Error()})
+		return false
 	}
-
-	gameToUpdate.PlayTime += duration.Minutes()
-	now := time.Now()
-	gameToUpdate.LastPlayed = &now
-	gameToUpdate.LaunchRestoreOverride = nil
-	if _, err := a.store.UpsertGame(gameToUpdate); err == nil {
-		a.queueRemoteCatalogSync("playtime update")
-		a.emitStateUpdated()
-	} else {
-		wailsruntime.LogErrorf(a.ctx, "store playtime update failed after %s ended: %v", gameID, err)
-	}
-
+	a.emitStateUpdated()
 	a.emitGameEnded(gameID, duration)
+	a.queueRemoteCatalogSync("playtime update")
 
+	// Persist the local archive before any remote checks. The upload worker
+	// independently validates storage handoffs and retries failed transfers.
+	a.remoteOpsMu.RLock()
+	defer a.remoteOpsMu.RUnlock()
 	bm := core.NewBackupManager(a.engine)
 	// 打包存档目录期间与同步/恢复互斥（M7），锁只覆盖读目录的短临界区
 	unlock := a.lockGameSync(gameID)
 	latest, latestErr := findManagedGame(a.store.Snapshot(), gameID)
 	if latestErr != nil {
 		unlock()
-		return
+		return false
 	}
 	a.emitRuntimeEvent("game:backup_starting", gameID)
 	backup, err := bm.CreateBackup(context.Background(), latest, "auto", msgAutoBackupName, a.store.Snapshot().Device.ID, a.store.DataDir(), nil)
-	unlock()
 	if err == nil && backup != nil {
 		backup, err = a.queueBackupUploadForGame(latest, *backup)
 	}
+	unlock()
 	if err != nil {
 		a.emitRuntimeEvent("game:backup_error", map[string]string{"id": gameID, "error": err.Error()})
-		return
+		return false
+	}
+	if err := a.markSteamRetry(latest); err != nil {
+		a.emitRuntimeEvent("game:backup_error", map[string]string{"id": gameID, "error": err.Error()})
 	}
 	if backup != nil && backup.Status == core.BackupStatusUploadFailed {
 		errorMessage := strings.TrimSpace(backup.LastError)
@@ -4110,6 +4100,7 @@ func (a *App) handleGameSessionEnded(gameID string, duration time.Duration) {
 		}
 		a.emitRuntimeEvent("game:backup_error", map[string]string{"id": gameID, "error": errorMessage})
 	}
+	return true
 }
 
 func findAccount(state core.AppState, accountID string) (core.StorageAccount, error) {
@@ -4655,6 +4646,10 @@ func (a *App) LaunchAndMonitorGame(gameID string) error {
 		unlock()
 		return err
 	}
+	if a.isGameRunning(gameID) {
+		unlock()
+		return nil
+	}
 
 	pm := core.NewProcessMonitor()
 	a.markGameRunning(gameID, true)
@@ -4665,9 +4660,7 @@ func (a *App) LaunchAndMonitorGame(gameID string) error {
 	}
 
 	onEnd := func(duration time.Duration) {
-		a.handleGameSessionEnded(gameID, duration)
-		a.markGameRunning(gameID, false)
-		a.requestBackgroundSync("game exited")
+		a.finishDesktopSession(gameID, duration)
 	}
 
 	// 60 秒内未识别到游戏进程：不记时长、不做会话结束自动备份，只通知前端
@@ -4677,7 +4670,7 @@ func (a *App) LaunchAndMonitorGame(gameID string) error {
 		a.emitRuntimeEvent("game:monitor_timeout", map[string]string{"gameId": gameID})
 	}
 
-	if err := pm.LaunchAndMonitor(a.ctx, game.InstallPath, onStart, onEnd, onMiss); err != nil {
+	if err := pm.LaunchAndMonitor(a.syncContext(), game, onStart, onEnd, onMiss); err != nil {
 		a.markGameRunning(gameID, false)
 		return err
 	}

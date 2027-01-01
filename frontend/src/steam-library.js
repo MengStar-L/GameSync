@@ -90,7 +90,7 @@ export function validateSteamManageForm(form, enabledAccountIds = []) {
   const conflictStrategy = String(form?.conflictStrategy || "");
 
   if (!executablePath) errors.executablePath = "请选择启动文件";
-  else if (!/\.exe$/i.test(executablePath)) errors.executablePath = "启动文件必须是 .exe 文件";
+  else if (!globalThis.gamesyncLinux && !/\.exe$/i.test(executablePath)) errors.executablePath = "启动文件必须是 .exe 文件";
   if (!savePath) errors.savePath = "请选择存档目录";
   if (form?.syncEnabled && !enabledAccounts.has(storageAccountId)) {
     errors.storageAccountId = "启用同步时请选择有效账号";

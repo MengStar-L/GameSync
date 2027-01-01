@@ -76,6 +76,13 @@ GameSync 是一个 Windows 桌面工具，用来管理那些没有稳定云存�
 
 ## 下载安装
 
+一加 Pad Pro 的 Armada OS 桌面有两个 ARM64 版本可选。
+
+- [GameSync 桌面版](linux/README.md)与 Windows 共用游戏库、Steam、标签、WebDAV、动态和设置页面。支持备份恢复和定时同步，首次启动可从轻量版导入已保存的主连接和匹配的存档目录。运行 `python scripts/package-linux.py` 可生成 `build/bin/linux/GameSync-Desktop-linux-arm64.tar.gz`。
+- [GameSync Pad 轻量版](pad/README.md)支持手动双向同步和冲突预览。运行 `python scripts/package-pad.py` 可生成 `build/bin/pad/GameSync-Pad-linux-arm64.tar.gz`。
+
+两个版本共享 WebDAV 存档，各自保留本机备份和同步记录。建议选定一个版本日常使用。以下安装步骤适用于 Windows。
+
 1. 打开 [最新版本下载页](https://github.com/MengStar-L/GameSync/releases/latest)。
 2. 下载 Windows 压缩包：
 
@@ -94,6 +101,8 @@ D:\Apps\GameSync
 ```text
 GameSync.exe
 ```
+
+同一路径下的 GameSync.exe 只运行一个管理器。再次双击会唤回已有窗口，放在不同目录的副本可以独立运行。游戏库、Steam 列表和详情页的竖版封面均使用 2∶3 比例，建议选用 600 × 900 的图片。
 
 为了让程序内自动更新顺利工作，建议把整个解压目录保留在一起，不要单独移动或删除其中的更新器文件。也建议不要放在 `C:\Program Files` 这类需要管理员权限的目录里。
 
@@ -154,6 +163,16 @@ GameSync 使用你自己的 WebDAV 服务器保存游戏目录、同步索引、
 | 只有云端变化 | 下载云端存档到本地 |
 | 本地和云端一致 | 直接启动游戏 |
 | 两边都改过 | 提示冲突，等待你选择 |
+
+### 直接从 Steam 启动
+
+可以让 Steam 在启动游戏前等待 GameSync。将空文件 `steam-auto-launch.enabled` 放在 `state.json` 旁并重启管理器即可启用。桌面管理器每 10 秒检查一次最近使用的 Steam 账号，只在 Steam 完全退出后补写启动选项。首次修改前会在原文件旁保存 `localconfig.vdf.before-gamesync`。新加入的游戏需已开启同步、设置本机存档目录并能找到游戏程序。
+
+电脑上从 Steam 启动已接入的游戏会按需唤醒 GameSync，管理器静默留在托盘。平板游戏模式会自动启动后台服务，在游戏模式右上角显示短暂的同步通知。云端不可达时可以选择用本地存档继续，发现冲突时先回到管理器处理。若要移除启动选项，请在管理器中关闭对应游戏的同步，退出 Steam 并等待检查完成。移动或卸载管理器前请先移除启动选项。
+
+启动检查仍会读取云端目录版本和游戏清单。两个不同的游戏可以同时传输存档，同一游戏的写入按顺序执行。计时从原游戏命令启动后开始。若 Steam 明确移除游戏，管理器等待约 2 秒确认退出。仅有进程消失时仍等待约 10 秒，避免误判启动器切换。
+
+退出后先打包本地备份。云端暂时不可用时，管理器会保存待同步记录，运行期间每 30 秒检查一次。备份压缩包按独立队列退避重试。启动前或恢复联网后会重新比较双方进度，发现冲突时停止自动处理。
 
 ### 备份存档
 

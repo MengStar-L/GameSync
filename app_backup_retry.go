@@ -6,7 +6,7 @@ import (
 
 	"gamesync/internal/core"
 
-	wailsruntime "github.com/wailsapp/wails/v2/pkg/runtime"
+	wailsruntime "gamesync/internal/desktop"
 )
 
 const (

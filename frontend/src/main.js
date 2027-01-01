@@ -21,15 +21,25 @@ import { mount as mountWelcome } from "./views/welcome.js";
 
 function bindWindowControls() {
   document.getElementById("wc-min")?.addEventListener("click", () => api.window.minimise());
-  document.getElementById("wc-max")?.addEventListener("click", () => {
-    api.window.toggleMaximise();
-    window.setTimeout(syncMaximized, 120);
+  const maximise = document.getElementById("wc-max");
+  maximise?.addEventListener("click", async () => {
+    try {
+      await api.window.toggleMaximise();
+    } finally {
+      window.setTimeout(syncMaximized, 120);
+    }
   });
   document.getElementById("wc-close")?.addEventListener("click", () => api.window.hide());
 
   function syncMaximized() {
     Promise.resolve(api.window.isMaximised())
-      .then((m) => document.body.classList.toggle("is-maximized", Boolean(m)))
+      .then((m) => {
+        document.body.classList.toggle("is-maximized", Boolean(m));
+        if (maximise) {
+          maximise.title = m ? "还原" : "最大化";
+          maximise.setAttribute("aria-label", maximise.title);
+        }
+      })
       .catch(() => {});
   }
   let t = 0;
@@ -166,6 +176,26 @@ async function boot() {
   );
 
   store.actions.bindBackendEvents();
+  let prompts = Promise.resolve();
+  function offerSetup(item) {
+    if (!item?.appId) return;
+    prompts = prompts.then(async () => {
+      const setup = await ui.confirm({
+        message: `《${item.name}》还没有在本机配置存档。要加入 GameSync 吗？`,
+        confirmText: "立即配置",
+        cancelText: "本次忽略",
+      });
+      if (setup) router.navigate("steam", { setupAppId: item.appId });
+    }).catch(() => toast("请在 Steam 页面配置存档", "warn"));
+  }
+  api.onEvent("steam:unmanaged", offerSetup);
+  let booted = false;
+  let requestedSetup = "";
+  api.onEvent("steam:configure", (item) => {
+    if (!item?.appId) return;
+    if (!booted) requestedSetup = item.appId;
+    else router.navigate("steam", { setupAppId: item.appId });
+  });
 
   if (api.isMock) {
     console.info("[GameSync] mock 模式：浏览器试驾，数据为演示样例");
@@ -179,6 +209,22 @@ async function boot() {
       store.actions.boot(),
     ]);
     router.navigate(first ? "welcome" : "library", {}, { push: false });
+    booted = true;
+    if (requestedSetup) router.navigate("steam", { setupAppId: requestedSetup });
+    for (const item of window.gamesyncPendingSetup || []) offerSetup(item);
+    if (window.gamesyncLastSession) {
+      const report = ui.h("aside", { class: "session-report", role: "status" },
+        ui.h("strong", {}, "上次游戏"),
+        ui.h("span", {}, window.gamesyncLastSession),
+        ui.h("button", { onclick: () => router.navigate("activity") }, "查看动态"),
+        ui.h("button", { onclick: () => report.remove() }, "关闭"),
+      );
+      document.getElementById("view").before(report);
+      window.gamesyncReportShown?.();
+    }
+    if (window.gamesyncManualSession) {
+      toast("本次启动已暂停定时同步，可从托盘菜单恢复。", "info");
+    }
   } catch (e) {
     console.error(e);
     toast(`初始化失败：${e?.message || e}`, "err");

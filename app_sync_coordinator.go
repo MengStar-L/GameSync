@@ -9,7 +9,7 @@ import (
 
 	"gamesync/internal/core"
 
-	wailsruntime "github.com/wailsapp/wails/v2/pkg/runtime"
+	wailsruntime "gamesync/internal/desktop"
 )
 
 const (
@@ -360,7 +360,11 @@ func (a *App) syncSaveForCoordinator(request core.SyncRunRequest, forceManualCon
 	request.GameID = strings.TrimSpace(request.GameID)
 	unlock := a.lockGameSync(request.GameID)
 	defer unlock()
+	return a.syncSaveLocked(request, forceManualConflict)
+}
 
+// Caller holds the per-game lock.
+func (a *App) syncSaveLocked(request core.SyncRunRequest, forceManualConflict bool) (core.SyncGameResult, core.SyncResourceStats) {
 	state := a.store.Snapshot()
 	game, findErr := findGame(state, request.GameID)
 	if findErr != nil {
@@ -396,9 +400,13 @@ func (a *App) syncSaveForCoordinator(request core.SyncRunRequest, forceManualCon
 		summary := failedSyncSummary(err)
 		return a.persistCoordinatorSyncResult(game, storageAccount.ID, game.Anchor, summary, startedAt), core.SyncResourceStats{}
 	}
-	if err := gateway.Catalog.EnsureSchema(a.syncContext()); err != nil {
-		summary := failedSyncSummary(err)
-		return a.persistCoordinatorSyncResult(game, storageAccount.ID, game.Anchor, summary, startedAt), core.SyncResourceStats{}
+	// WebDAV reads handle an absent manifest. Every WebDAV write already
+	// ensures its own parent collections, so a read needn't issue MKCOLs.
+	if _, webdav := gateway.Catalog.(*core.WebdavClient); !webdav {
+		if err := gateway.Catalog.EnsureSchema(a.syncContext()); err != nil {
+			summary := failedSyncSummary(err)
+			return a.persistCoordinatorSyncResult(game, storageAccount.ID, game.Anchor, summary, startedAt), core.SyncResourceStats{}
+		}
 	}
 	remoteRecord, err := gateway.Catalog.LoadRemoteManifest(a.syncContext(), game.ID)
 	if err != nil {
@@ -478,7 +486,7 @@ func (a *App) syncSaveForCoordinator(request core.SyncRunRequest, forceManualCon
 	} else if summary.Status == "success" {
 		if _, commitErr := index.CommitGameSnapshotWithOptions(
 			game.ID, indexedGame.ChangeGeneration, indexedGame.DirtyPaths,
-			anchor.LastRemoteVersion, anchor.LastManifest.Hash, core.FilterSyncManifest(anchor.LastManifest, game.Sync),
+			anchor.LastRemoteVersion, anchor.LastManifest.Hash, core.LocalIndexManifest(anchor.LastManifest, buildResult.Manifest, game.Sync),
 			core.DeviceIndexCommitOptions{FullHash: forceFullHash},
 		); commitErr != nil {
 			_ = index.MarkRebuild(game.ID)

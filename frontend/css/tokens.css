@@ -26,8 +26,8 @@
 
 :root {
   /* ---------- 字体 ---------- */
-  --font-display: "Fraunces", Georgia, "Microsoft YaHei UI", "PingFang SC", serif;
-  --font-body: "Segoe UI", "Microsoft YaHei UI", "PingFang SC", "Helvetica Neue", sans-serif;
+  --font-display: "Fraunces", Georgia, "Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC", serif;
+  --font-body: "Segoe UI", "Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC", "Helvetica Neue", sans-serif;
   --font-mono: "Cascadia Code", Consolas, monospace;
 
   /* ---------- 纸与墨 ---------- */

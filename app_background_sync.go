@@ -9,7 +9,7 @@ import (
 
 	"gamesync/internal/core"
 
-	wailsruntime "github.com/wailsapp/wails/v2/pkg/runtime"
+	wailsruntime "gamesync/internal/desktop"
 )
 
 const (
@@ -34,6 +34,14 @@ func (a *App) startBackgroundSyncScheduler() {
 	a.backgroundSyncMu.Lock()
 	a.backgroundSyncStarted = true
 	a.backgroundSyncStopped = false
+	if a.silentStart {
+		// A cold Steam launch already has a foreground save check.
+		if delay := a.backgroundSyncInterval(); delay > 0 {
+			a.scheduleBackgroundSyncLocked(delay)
+		}
+		a.backgroundSyncMu.Unlock()
+		return
+	}
 	a.backgroundSyncMu.Unlock()
 	a.requestBackgroundSync("startup")
 }

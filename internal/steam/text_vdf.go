@@ -83,8 +83,12 @@ func parseAppManifest(reader io.Reader) (steamManifest, error) {
 	}
 	installDir, _ := stringValueFold(state, "installdir")
 	installDir = strings.TrimSpace(installDir)
-	cleanInstallDir := filepath.Clean(installDir)
-	if installDir == "" || filepath.IsAbs(cleanInstallDir) || pathEscapes(cleanInstallDir) {
+	// Steam libraries may move between Windows and Linux. On Linux filepath
+	// does not treat backslashes or drive letters as path syntax.
+	portableDir := strings.ReplaceAll(installDir, "\\", "/")
+	cleanInstallDir := filepath.Clean(filepath.FromSlash(portableDir))
+	if cleanInstallDir == "." || strings.HasPrefix(portableDir, "/") ||
+		strings.ContainsAny(portableDir, ":\x00") || filepath.IsAbs(cleanInstallDir) || pathEscapes(cleanInstallDir) {
 		return steamManifest{}, errors.New("Steam app manifest has an invalid install directory")
 	}
 

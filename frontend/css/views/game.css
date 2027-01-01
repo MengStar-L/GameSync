@@ -63,7 +63,7 @@
 }
 
 .gd-cover {
-  aspect-ratio: 3 / 4;
+  aspect-ratio: 2 / 3;
   width: 100%;
   border: 1px solid var(--line-strong);
   border-radius: var(--radius);
@@ -666,7 +666,7 @@
 }
 
 .gd-cover-pick-img {
-  aspect-ratio: 3 / 4;
+  aspect-ratio: 2 / 3;
   width: 100%;
   border: 1px solid var(--line);
   border-radius: var(--radius);

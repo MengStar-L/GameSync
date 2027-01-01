@@ -49,6 +49,18 @@ const [{ store }, { applyBackupUploadOutcome }] = await Promise.all([
 await store.actions.boot();
 store.actions.bindBackendEvents();
 
+test("playtime persistence errors leave a visible warning instead of a recorded-session state", () => {
+  const previousDocument = globalThis.document;
+  globalThis.document = { getElementById: () => null };
+  try {
+    eventHandlers.get("game:session_error")({ id: "playtime-game", error: "Disk is full" });
+    assert.equal(store.select.runtimeStatus("playtime-game").tone, "warn");
+    assert.equal(store.select.runtimeStatus("playtime-game").detail, "Disk is full");
+  } finally {
+    globalThis.document = previousDocument;
+  }
+});
+
 test("an upload event that beats CreateGameBackup keeps the authoritative outcome", async () => {
   const create = store.actions.createGameBackup("game-1", "manual", "slot");
   eventHandlers.get("game:backup_upload_succeeded")({

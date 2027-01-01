@@ -186,7 +186,7 @@
 
 .steam-card-cover {
   position: relative;
-  aspect-ratio: 3 / 4;
+  aspect-ratio: 2 / 3;
   overflow: hidden;
   background: var(--paper-2);
 }
@@ -369,7 +369,7 @@
 
 .steam-managed-cover {
   position: relative;
-  aspect-ratio: 3 / 4;
+  aspect-ratio: 2 / 3;
   overflow: hidden;
   border: 1px solid var(--line);
   border-radius: var(--radius-sm);

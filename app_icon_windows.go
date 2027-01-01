@@ -140,7 +140,7 @@ func findMainWindowHandles() ([]windows.Handle, error) {
 		handle := windows.Handle(hwnd)
 		className := getWindowClassName(handle)
 		title := getWindowTitle(handle)
-		if className == mainWindowClassName || (strings.EqualFold(title, "GameSync") && className != "GameSyncTrayWindow") {
+		if className == mainWindowClassName || strings.HasPrefix(className, mainWindowClassName+"-") || (strings.EqualFold(title, "GameSync") && className != "GameSyncTrayWindow") {
 			enumState.handles = append(enumState.handles, handle)
 		}
 		return 1

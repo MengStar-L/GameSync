@@ -1,0 +1,16 @@
+[Unit]
+Description=GameSync Steam game session
+# An exit upload can outlive Gamescope while KDE is starting.
+After=gamescope-session-plus@steam.service
+ConditionPathExists=%h/.local/share/gamesync-desktop/state.json
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -IB %h/.local/opt/gamesync-desktop/game_mode.py
+WorkingDirectory=%h/.local/opt/gamesync-desktop
+UMask=0077
+TimeoutStopSec=25
+Restart=no
+
+[Install]
+WantedBy=gamescope-session-plus@steam.service

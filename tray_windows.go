@@ -20,6 +20,28 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+func (a *App) startTray() error {
+	if runtime.GOOS != "windows" || a.ctx == nil || a.tray != nil {
+		return nil
+	}
+
+	iconPath := ""
+	if len(trayIconPNG) == 0 {
+		var err error
+		iconPath, err = a.resolveIconPath()
+		if err != nil {
+			return err
+		}
+	}
+
+	tray, err := newWindowsTray(a.ctx, iconPath, trayIconPNG)
+	if err != nil {
+		return err
+	}
+	a.tray = tray
+	return nil
+}
+
 type trayController interface {
 	Close()
 }

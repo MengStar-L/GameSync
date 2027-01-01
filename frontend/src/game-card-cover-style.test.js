@@ -8,9 +8,19 @@ const css = readFileSync(
   "utf8",
 );
 
-test("overlay cards use a uniform filled 7:10 cover frame", () => {
+test("library, Steam and detail frames match 300x450 and 600x900 Steam covers", () => {
   assert.match(css, /\.lib-mode-overlay-hover \.lib-card,[\s\S]*?align-self: start;/);
-  assert.match(css, /\.lib-mode-overlay-hover \.lib-card-cover,[\s\S]*?aspect-ratio: 7 \/ 10;/);
+  assert.match(css, /\.lib-card-cover\s*\{[^}]*aspect-ratio: 2 \/ 3;/);
+  assert.doesNotMatch(css, /\.lib-mode-overlay-[\w-]+ \.lib-card-cover\s*\{[^}]*aspect-ratio:/);
+  for (const [view, selectors] of [
+    ["steam", ["steam-card-cover", "steam-managed-cover"]],
+    ["game", ["gd-cover", "gd-cover-pick-img"]],
+  ]) {
+    const sheet = readFileSync(new URL("../css/views/" + view + ".css", import.meta.url), "utf8");
+    for (const selector of selectors) {
+      assert.match(sheet, new RegExp("\\." + selector + "\\s*\\{[^}]*aspect-ratio: 2 / 3;"));
+    }
+  }
   assert.match(css, /\.lib-mode-overlay-hover \.lib-card-cover \.cover img,[\s\S]*?object-fit: cover;[\s\S]*?object-position: center;/);
   assert.doesNotMatch(css, /aspect-ratio:\s*var\(/);
 });

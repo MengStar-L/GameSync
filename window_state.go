@@ -15,11 +15,12 @@ const (
 )
 
 type windowState struct {
-	X          int    `json:"x"`
-	Y          int    `json:"y"`
-	Width      int    `json:"width"`
-	Height     int    `json:"height"`
-	StartState string `json:"startState"`
+	X             int    `json:"x"`
+	Y             int    `json:"y"`
+	Width         int    `json:"width"`
+	Height        int    `json:"height"`
+	StartState    string `json:"startState"`
+	RestoreBounds bool   `json:"restoreBounds,omitempty"`
 }
 
 func defaultWindowState() windowState {
@@ -31,6 +32,15 @@ func defaultWindowState() windowState {
 }
 
 func (s windowState) normalize() windowState {
+	// Older versions saved the monitor rectangle as the restore bounds.
+	// This app has no fullscreen mode in its title bar.
+	if s.StartState == windowStateFullscreen {
+		return defaultWindowState()
+	}
+	if s.StartState == windowStateMaximised && !s.RestoreBounds {
+		s = defaultWindowState()
+		s.StartState = windowStateMaximised
+	}
 	if s.Width < 1200 {
 		s.Width = 1200
 	}
@@ -39,7 +49,7 @@ func (s windowState) normalize() windowState {
 	}
 
 	switch s.StartState {
-	case windowStateNormal, windowStateMaximised, windowStateFullscreen:
+	case windowStateNormal, windowStateMaximised:
 	default:
 		s.StartState = windowStateNormal
 	}
@@ -51,11 +61,26 @@ func (s windowState) WindowStartState() options.WindowStartState {
 	switch s.StartState {
 	case windowStateMaximised:
 		return options.Maximised
-	case windowStateFullscreen:
-		return options.Fullscreen
 	default:
 		return options.Normal
 	}
+}
+
+func (s windowState) withMetrics(m windowMetrics) windowState {
+	s = s.normalize()
+	switch {
+	case m.IsMinimised:
+		return s
+	case m.IsMaximised:
+		// Wails also reports fullscreen when a maximised window spans the monitor.
+		s.StartState = windowStateMaximised
+		s.RestoreBounds = true
+	case m.IsFullscreen:
+		s.StartState = windowStateNormal
+	case m.Width > 0 && m.Height > 0:
+		s = windowState{X: m.X, Y: m.Y, Width: m.Width, Height: m.Height, StartState: windowStateNormal}
+	}
+	return s.normalize()
 }
 
 func (s windowState) HasPosition() bool {

@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -89,7 +90,22 @@ func InspectLaunchSync(ctx context.Context, game Game, gateway *StorageGateway) 
 	switch {
 	case len(conflicts) > 0:
 		inspection.Status = "conflict"
-		inspection.Message = fmt.Sprintf("检测到 %d 个文件冲突，启动前请选择保留本地还是云端版本。", len(conflicts))
+		names := make([]string, 0, 3)
+		for _, diff := range conflicts {
+			name := []rune(diff.Path)
+			if len(name) > 64 {
+				name = append([]rune("…"), name[len(name)-63:]...)
+			}
+			names = append(names, string(name))
+			if len(names) == 3 {
+				break
+			}
+		}
+		files := strings.Join(names, "、")
+		if len(conflicts) > len(names) {
+			files += "等"
+		}
+		inspection.Message = fmt.Sprintf("本地和云端的改动发生冲突，涉及 %s（共 %d 项）。请选择这些文件要保留的版本。", files, len(conflicts))
 	case len(uploads) > 0 && len(downloads) == 0:
 		inspection.Status = "local_newer"
 		inspection.Message = fmt.Sprintf("检测到本地有 %d 项较新的存档改动，启动前会先上传到云端。", len(uploads))
@@ -174,6 +190,11 @@ func (e *Engine) SyncGameWithPreparedManifest(ctx context.Context, device Device
 	}
 
 	localManifest = FilterSyncManifest(localManifest, game.Sync)
+	if runtime.GOOS == "linux" {
+		if err := CheckPortablePaths(localManifest, remoteRecord.Manifest); err != nil {
+			return SyncSummary{}, game.Anchor, err
+		}
+	}
 	if remoteRecord.Version == 0 && len(remoteRecord.Manifest.Files) == 0 {
 		if len(localManifest.Files) == 0 {
 			summary := SyncSummary{
@@ -194,6 +215,7 @@ func (e *Engine) SyncGameWithPreparedManifest(ctx context.Context, device Device
 			return SyncSummary{}, game.Anchor, err
 		}
 
+		localManifest = portableFileTimes(localManifest)
 		record := RemoteManifestRecord{
 			GameID:          game.ID,
 			Version:         nextVersion,
@@ -280,6 +302,7 @@ func (e *Engine) SyncGameWithPreparedManifest(ctx context.Context, device Device
 	anchor := SyncAnchor{}
 	if len(uploads) > 0 {
 		mergedManifest.Version = remoteRecord.Version + 1
+		mergedManifest = portableFileTimes(mergedManifest)
 		record := RemoteManifestRecord{
 			GameID:          game.ID,
 			Version:         mergedManifest.Version,
@@ -316,6 +339,47 @@ func (e *Engine) SyncGameWithPreparedManifest(ctx context.Context, device Device
 		SyncedAt:   time.Now(),
 	}
 	return summary, anchor, nil
+}
+
+// LocalIndexManifest keeps actual local mtimes for files that were not
+// replaced. The cloud and its anchor use NTFS ticks, but the next local
+// snapshot verification must match the exact nanoseconds observed on Linux.
+func LocalIndexManifest(published, local SyncManifest, config SyncConfig) SyncManifest {
+	indexed := FilterSyncManifest(published, config)
+	if runtime.GOOS != "linux" {
+		return indexed
+	}
+	observed := manifestMap(local)
+	for i := range indexed.Files {
+		file := &indexed.Files[i]
+		if prev := observed[file.Path]; prev != nil && sameFile(prev, file) {
+			file.ModifiedAt = prev.ModifiedAt
+		}
+	}
+	indexed.Hash = hashManifestFiles(indexed.Files)
+	return indexed
+}
+
+// NTFS timestamps use 100 ns ticks. Publish representable times so existing
+// Windows clients can verify the downloaded file after Chtimes. Keep the exact
+// source timestamps until the stable upload snapshot has been checked.
+func portableFileTimes(m SyncManifest) SyncManifest {
+	const tick = 100 * time.Nanosecond
+	changed := false
+	for i, file := range m.Files {
+		if file.ModifiedAt.Nanosecond()%int(tick) == 0 {
+			continue
+		}
+		if !changed {
+			m.Files = append([]ManifestFile(nil), m.Files...)
+			changed = true
+		}
+		m.Files[i].ModifiedAt = file.ModifiedAt.Truncate(tick)
+	}
+	if changed {
+		m.Hash = hashManifestFiles(m.Files)
+	}
+	return m
 }
 
 func BuildLocalManifest(root string, includePatterns []string, excludePatterns []string) (SyncManifest, error) {
@@ -802,6 +866,16 @@ func FilterSyncManifest(manifest SyncManifest, config SyncConfig) SyncManifest {
 	}
 	filtered.Hash = hashManifestFiles(filtered.Files)
 	return filtered
+}
+
+// PreviewGameSync uses the same three-way merge as SyncGameWithPreparedManifest.
+// Callers must reset the anchor when switching storage accounts or save paths.
+func PreviewGameSync(game Game, local SyncManifest, remote RemoteManifestRecord, choice string) []ManifestDiff {
+	if remote.Version == 0 && len(remote.Manifest.Files) == 0 {
+		return diffsFromManifest(FilterSyncManifest(local, game.Sync), "upload")
+	}
+	_, uploads, downloads, conflicts := mergeGameManifests(game, local, remote.Manifest, choice)
+	return append(append(uploads, downloads...), conflicts...)
 }
 
 func mergeGameManifests(game Game, local, remote SyncManifest, choice string) (SyncManifest, []ManifestDiff, []ManifestDiff, []ManifestDiff) {

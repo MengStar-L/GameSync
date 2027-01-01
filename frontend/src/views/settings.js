@@ -304,7 +304,9 @@ export function mount(root, ctx) {
     "update",
     "软件更新",
     h("div", { class: "set-kvs" }, verKv.row, chanKv.row, buildKv.row),
-    h("div", { class: "set-actions" }, checkBtn),
+    globalThis.gamesyncLinux
+      ? h("p", { class: "set-sub" }, "Linux 桌面版请使用对应架构的安装包更新。")
+      : h("div", { class: "set-actions" }, checkBtn),
     updateResult,
   );
 

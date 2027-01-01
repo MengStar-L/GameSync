@@ -1002,6 +1002,7 @@ select.input {
 }
 
 .conflict-msg {
+  overflow-wrap: anywhere;
   color: var(--ink-2);
   font-size: 13.5px;
   line-height: 1.7;

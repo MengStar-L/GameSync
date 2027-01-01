@@ -501,6 +501,16 @@ func (c *WebdavClient) LoadRemoteCatalog(ctx context.Context) (RemoteCatalog, ma
 	return catalog, encrypted, nil
 }
 
+// LaunchRevision reads the handoff and revision from one fresh GET. A
+// migration or a missing document always needs full reconciliation.
+func (c *WebdavClient) LaunchRevision(ctx context.Context) (int64, error) {
+	doc, _, exists, err := c.loadCatalogDocument(ctx)
+	if err != nil || !exists || doc.Catalog.Handoff != nil || doc.Catalog.StorageGeneration != 0 {
+		return 0, err
+	}
+	return doc.Revision, nil
+}
+
 func (c *WebdavClient) LoadStorageHandoff(ctx context.Context) (StorageHandoff, error) {
 	document, _, _, err := c.loadCatalogDocument(ctx)
 	if err != nil {

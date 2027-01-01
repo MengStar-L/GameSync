@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"unicode"
@@ -78,7 +80,7 @@ func (s *DiscoveryService) executableCandidates(ctx context.Context, app install
 			}
 			return nil
 		}
-		if !strings.EqualFold(filepath.Ext(entry.Name()), ".exe") || excludedExecutableName(entry.Name()) {
+		if excludedExecutableName(entry.Name()) || !IsGameExecutable(path) {
 			return nil
 		}
 		info, infoErr := entry.Info()
@@ -167,4 +169,26 @@ func excludedExecutableName(name string) bool {
 		}
 	}
 	return false
+}
+
+// IsGameExecutable accepts Proton executables and native Linux binaries/scripts.
+func IsGameExecutable(path string) bool {
+	if strings.EqualFold(filepath.Ext(path), ".exe") {
+		return true
+	}
+	if runtime.GOOS != "linux" || strings.Contains(strings.ToLower(filepath.Base(path)), ".so") {
+		return false
+	}
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 {
+		return false
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+	var magic [4]byte
+	n, _ := file.Read(magic[:])
+	return n >= 2 && string(magic[:2]) == "#!" || n == 4 && string(magic[:]) == "\x7fELF"
 }

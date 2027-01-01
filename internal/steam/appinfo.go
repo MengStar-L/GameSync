@@ -1,6 +1,7 @@
 package steam
 
 import (
+	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -46,6 +47,9 @@ func (c *appInfoCache) load(path string) (map[string]string, error) {
 	defer c.mu.Unlock()
 
 	info, err := c.stat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return c.loadShards(filepath.Join(filepath.Dir(path), "appinfo"))
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -75,4 +79,35 @@ func cloneAppTypes(types map[string]string) map[string]string {
 		cloned[appID] = appType
 	}
 	return cloned
+}
+
+// Some Steam installations only ship appinfo/appinfo_XX.vdf. Load a
+// consistent snapshot of complete entries even while Steam updates a shard.
+func (c *appInfoCache) loadShards(dir string) (map[string]string, error) {
+	files, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	types := map[string]string{}
+	for _, file := range files {
+		ok, _ := filepath.Match("appinfo_[0-9a-fA-F][0-9a-fA-F].vdf", file.Name())
+		if !ok || !file.Type().IsRegular() {
+			continue
+		}
+		data, err := c.readFile(filepath.Join(dir, file.Name()))
+		if err != nil {
+			continue
+		}
+		entries, err := parseAppTypes(data)
+		if err != nil {
+			continue
+		}
+		for id, kind := range entries {
+			types[id] = kind
+		}
+	}
+	if len(types) == 0 {
+		return nil, fs.ErrNotExist
+	}
+	return types, nil
 }

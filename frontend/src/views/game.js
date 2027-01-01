@@ -347,7 +347,7 @@ export function mount(root, ctx) {
       h(
         "div",
         { class: "gd-stats card" },
-        statCell("总时长", (live?.playTime || 0) >= 1 ? fmtDuration(live.playTime) : "—"),
+        statCell("总时长", (live?.playTime || 0) > 0 ? fmtDuration(live.playTime) : "—"),
         statCell("上次游玩", fmtTime(live?.lastPlayed)),
         statCell("备份数", String(live?.backupCount ?? 0)),
         syncStatCell(live?.lastSync, live),
