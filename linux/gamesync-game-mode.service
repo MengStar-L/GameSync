@@ -2,7 +2,6 @@
 Description=GameSync Steam game session
 # An exit upload can outlive Gamescope while KDE is starting.
 After=gamescope-session-plus@steam.service
-ConditionPathExists=%h/.local/share/gamesync-desktop/state.json
 
 [Service]
 Type=simple

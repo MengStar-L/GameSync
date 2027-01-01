@@ -13,6 +13,7 @@ import (
 	"sync"
 	"syscall"
 
+	"gamesync/internal/core"
 	"gamesync/internal/desktop"
 	"gamesync/internal/steam"
 )
@@ -134,8 +135,10 @@ func serveQt(dir string, input io.Reader, output io.Writer, automaticSync bool) 
 			if !automaticSync {
 				automaticSync = true
 				a.startBackgroundSyncScheduler()
-				a.stopLaunchService = a.startLaunchService(ctx, true)
-				a.startSteamWatch(ctx)
+				if os.Getenv("GAMESYNC_STEAM_INTEGRATION") == "1" {
+					a.stopLaunchService = a.startLaunchService(ctx, true)
+					a.startSteamWatch(ctx)
+				}
 			}
 			continue
 		}
@@ -176,6 +179,22 @@ func main() {
 	dir := filepath.Join(root, "gamesync-desktop")
 	var err error
 	switch {
+	case len(os.Args) == 2 && os.Args[1] == "--version":
+		fmt.Println(core.Version)
+		return
+	case len(os.Args) == 2 && os.Args[1] == "--clear-steam-options":
+		exe, e := os.Executable()
+		if e != nil {
+			os.Exit(1)
+		}
+		status, e := steam.ReconcileLaunchOptions(context.Background(), exe, nil)
+		if errors.Is(e, steam.ErrSteamNotFound) || errors.Is(e, os.ErrNotExist) {
+			return
+		}
+		if e != nil || status == "pending" {
+			os.Exit(1)
+		}
+		return
 	case len(os.Args) >= 2 && os.Args[1] == "--steam-preflight":
 		os.Exit(runSteamCommand(dir, os.Args[2:]))
 	case len(os.Args) == 2 && os.Args[1] == "--game-mode":

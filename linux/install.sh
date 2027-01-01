@@ -11,30 +11,33 @@ test -x /usr/bin/systemd-creds
 dest="$HOME/.local/opt/gamesync-desktop"
 menu="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 mkdir -p "$dest/web/assets" "$menu"
-install -m 644 web/assets/* "$dest/web/assets/"
-install -m 644 gamesync.py game_mode.py mode_prompt.py bridge.js icon.png README.md THIRD_PARTY_NOTICES.md "$dest/"
-install -m 755 gamesync-core "$dest/gamesync-core.new"
-mv -f "$dest/gamesync-core.new" "$dest/gamesync-core"
-install -m 755 GameSync.sh "$dest/"
-install -m 644 web/index.html "$dest/web/"
+if [ "${1:-}" != "--register-only" ]; then
+    install -m 644 web/assets/* "$dest/web/assets/"
+    install -m 644 gamesync.py maintenance.py game_mode.py mode_prompt.py bridge.js icon.png README.md THIRD_PARTY_NOTICES.md "$dest/"
+    install -m 755 gamesync-core "$dest/gamesync-core.new"
+    mv -f "$dest/gamesync-core.new" "$dest/gamesync-core"
+    install -m 755 GameSync.sh install.sh "$dest/"
+    install -m 644 gamesync-game-mode.service "$dest/"
+    install -m 644 web/index.html "$dest/web/"
+fi
+autostart="${XDG_CONFIG_HOME:-$HOME/.config}/autostart"
+mkdir -p "$autostart"
 if [ -x /usr/libexec/armada/launch-steam ] && [ -x /usr/bin/steamos-session-select ]; then
     units="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
-    autostart="${XDG_CONFIG_HOME:-$HOME/.config}/autostart"
-    mkdir -p "$units" "$autostart"
+    mkdir -p "$units"
     install -m 644 gamesync-game-mode.service "$units/"
-    cat > "$autostart/gamesync-return.desktop" <<EOF
+    systemctl --user daemon-reload
+fi
+cat > "$autostart/gamesync-return.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=GameSync
-Comment=回到桌面时显示本次游戏的存档同步结果
+Comment=按本机 Steam 集成设置启动后台同步，回到桌面时显示存档同步结果
 OnlyShowIn=KDE;
 Exec="$dest/GameSync.sh" --return-from-mode
 Icon=$dest/icon.png
 Terminal=false
 EOF
-    systemctl --user daemon-reload
-    systemctl --user enable gamesync-game-mode.service
-fi
 cat > "$menu/gamesync-desktop.desktop" <<EOF
 [Desktop Entry]
 Type=Application

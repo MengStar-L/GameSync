@@ -177,7 +177,11 @@ func (u *Updater) Download(ctx context.Context, request UpdateDownloadRequest) (
 	if err := os.MkdirAll(downloadDir, 0o755); err != nil {
 		return UpdateDownloadResult{}, fmt.Errorf("create update download dir: %w", err)
 	}
-	archivePath := filepath.Join(downloadDir, fmt.Sprintf("GameSync-%s-%s.zip", version, PlatformKey()))
+	extension := ".zip"
+	if u.Options.Platform == "linux-arm64" {
+		extension = ".tar.gz"
+	}
+	archivePath := filepath.Join(downloadDir, fmt.Sprintf("GameSync-%s-%s%s", version, u.Options.Platform, extension))
 	tempPath := archivePath + ".download"
 	_ = os.Remove(tempPath)
 
@@ -199,7 +203,11 @@ func (u *Updater) Download(ctx context.Context, request UpdateDownloadRequest) (
 		return UpdateDownloadResult{}, fmt.Errorf("create update archive: %w", err)
 	}
 	hasher := sha256.New()
-	written, copyErr := io.Copy(io.MultiWriter(file, hasher), response.Body)
+	var body io.Reader = response.Body
+	if asset.Size > 0 {
+		body = io.LimitReader(body, asset.Size+1)
+	}
+	written, copyErr := io.Copy(io.MultiWriter(file, hasher), body)
 	closeErr := file.Close()
 	if copyErr != nil {
 		_ = os.Remove(tempPath)

@@ -34,6 +34,7 @@
   };
   const windowAction = (action) => connected.then(host => host.control(action));
   window.gamesyncReportShown = () => windowAction("report-shown");
+  window.gamesyncConfigureSteam = () => call("RestartForSteamSetup", []);
   window.go = { main: { App: new Proxy({}, {
     get: (_, method) => (...args) => call(method, args),
   }) } };

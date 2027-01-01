@@ -17,6 +17,7 @@ import {
 const SECTIONS = [
   { key: "paths", label: "本地路径", icon: "folder" },
   { key: "device", label: "设备信息", icon: "monitor" },
+  ...(globalThis.gamesyncLinux ? [{ key: "steam", label: "Steam 集成", icon: "gamepad" }] : []),
   { key: "update", label: "软件更新", icon: "rocket" },
   { key: "prefs", label: "同步偏好", icon: "sliders" },
   { key: "arch", label: "架构说明", icon: "database" },
@@ -187,6 +188,29 @@ export function mount(root, ctx) {
     h("div", { class: "set-kvs" }, devNameKv.row, devPlatKv.row, devIdKv.row, devStartKv.row),
   );
 
+  const steamSections = [];
+  if (globalThis.gamesyncLinux) {
+    const configure = h("button", {
+      class: "btn",
+      onClick: () => withBusy(configure, async () => {
+        try {
+          if (await ui.confirm({
+            message: "将重启 GameSync 并重新选择 Steam 集成。若要关闭集成，请先完全退出 Steam，以便移除本程序写入的启动选项。",
+            confirmText: "重启并设置",
+            cancelText: "取消",
+          })) await globalThis.gamesyncConfigureSteam();
+        } catch (e) {
+          toast(errMsg(e), "err");
+        }
+      }),
+    }, "更改集成设置");
+    steamSections.push(section("steam", "Steam 集成",
+      h("p", { class: "set-note" }, globalThis.gamesyncSteamEnabled
+        ? "已启用 · 登录桌面后自动运行，检测 Steam 游戏并按设置同步。启动选项会在 Steam 完全退出后自动更新。"
+        : "未启用 · 可手动管理游戏和同步存档。启用后会自动检测 Steam 游戏并配置启动前同步。"),
+      h("div", { class: "set-actions" }, configure)));
+  }
+
   /* ---------------- 3. 软件更新 ---------------- */
 
   const verKv = kvRow("当前版本", skeleton("set-skel-line"));
@@ -304,9 +328,7 @@ export function mount(root, ctx) {
     "update",
     "软件更新",
     h("div", { class: "set-kvs" }, verKv.row, chanKv.row, buildKv.row),
-    globalThis.gamesyncLinux
-      ? h("p", { class: "set-sub" }, "Linux 桌面版请使用对应架构的安装包更新。")
-      : h("div", { class: "set-actions" }, checkBtn),
+    h("div", { class: "set-actions" }, checkBtn),
     updateResult,
   );
 
@@ -618,7 +640,7 @@ export function mount(root, ctx) {
       "div",
       { class: "set-layout" },
       h("nav", { class: "set-nav" }, navItems),
-      h("main", { class: "set-main stagger" }, secPaths, secDevice, secUpdate, secPrefs, secArch, secBackup),
+      h("main", { class: "set-main stagger" }, secPaths, secDevice, ...steamSections, secUpdate, secPrefs, secArch, secBackup),
     ),
   );
 

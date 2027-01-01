@@ -81,7 +81,7 @@ GameSync 是一个 Windows 桌面工具，用来管理那些没有稳定云存�
 - [GameSync 桌面版](linux/README.md)与 Windows 共用游戏库、Steam、标签、WebDAV、动态和设置页面。支持备份恢复和定时同步，首次启动可从轻量版导入已保存的主连接和匹配的存档目录。运行 `python scripts/package-linux.py` 可生成 `build/bin/linux/GameSync-Desktop-linux-arm64.tar.gz`。
 - [GameSync Pad 轻量版](pad/README.md)支持手动双向同步和冲突预览。运行 `python scripts/package-pad.py` 可生成 `build/bin/pad/GameSync-Pad-linux-arm64.tar.gz`。
 
-两个版本共享 WebDAV 存档，各自保留本机备份和同步记录。建议选定一个版本日常使用。以下安装步骤适用于 Windows。
+两个版本共享 WebDAV 存档，各自保留本机备份和同步记录。建议选定一个版本日常使用。Linux ARM64 桌面版从 v0.1.22 起和 Windows 一同发布。在发布页下载 `GameSync-Desktop-linux-arm64.tar.gz`，解压后在平板运行 `./install.sh`。首次打开可选择「全部启用」完成 Steam 集成，后续可在「设置 → 软件更新」中升级。以下安装步骤适用于 Windows。
 
 1. 打开 [最新版本下载页](https://github.com/MengStar-L/GameSync/releases/latest)。
 2. 下载 Windows 压缩包：
@@ -166,7 +166,7 @@ GameSync 使用你自己的 WebDAV 服务器保存游戏目录、同步索引、
 
 ### 直接从 Steam 启动
 
-可以让 Steam 在启动游戏前等待 GameSync。将空文件 `steam-auto-launch.enabled` 放在 `state.json` 旁并重启管理器即可启用。桌面管理器每 10 秒检查一次最近使用的 Steam 账号，只在 Steam 完全退出后补写启动选项。首次修改前会在原文件旁保存 `localconfig.vdf.before-gamesync`。新加入的游戏需已开启同步、设置本机存档目录并能找到游戏程序。
+可以让 Steam 在启动游戏前等待 GameSync。Windows 端将空文件 `steam-auto-launch.enabled` 放在 `state.json` 旁并重启管理器即可启用。Linux 桌面版在「设置 → Steam 集成」中启用。桌面管理器每 10 秒检查一次最近使用的 Steam 账号，只在 Steam 完全退出后补写启动选项。首次修改前会在原文件旁保存 `localconfig.vdf.before-gamesync`。新加入的游戏需已开启同步、设置本机存档目录并能找到游戏程序。
 
 电脑上从 Steam 启动已接入的游戏会按需唤醒 GameSync，管理器静默留在托盘。平板游戏模式会自动启动后台服务，在游戏模式右上角显示短暂的同步通知。云端不可达时可以选择用本地存档继续，发现冲突时先回到管理器处理。若要移除启动选项，请在管理器中关闭对应游戏的同步，退出 Steam 并等待检查完成。移动或卸载管理器前请先移除启动选项。
 

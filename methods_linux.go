@@ -2,7 +2,12 @@ package main
 
 // Explicitly limit the WebChannel surface to the desktop UI API.
 func desktopMethods(a *App) map[string]any {
+	maintenance := &linuxMaintenance{app: a}
 	return map[string]any{
+		"CheckForUpdates":               a.CheckForUpdates,
+		"DownloadUpdate":                maintenance.download,
+		"ApplyUpdateAndRestart":         maintenance.apply,
+		"RestartForSteamSetup":          maintenance.configure,
 		"Bootstrap":                     a.Bootstrap,
 		"CancelStorageMigration":        a.CancelStorageMigration,
 		"CleanupUnavailableGameBackup":  a.CleanupUnavailableGameBackup,

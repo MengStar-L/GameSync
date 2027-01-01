@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from PySide6.QtCore import (QFile, QIODevice, QLockFile, QObject, QProcess, QSettings,
@@ -19,6 +20,9 @@ from PySide6.QtWidgets import (QApplication, QFileDialog, QMainWindow, QMenu, QM
                                QProgressDialog, QSystemTrayIcon)
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))  # -I omits the installed script directory.
+import maintenance
+sys.path.pop(0)
 WEB = HERE / "web"
 INDEX = WEB / "index.html"
 CORE = str(HERE / "gamesync-core")
@@ -28,11 +32,42 @@ if not ROOT.is_absolute():
 DATA = ROOT / "gamesync-desktop"
 PAD = ROOT / "gamesync-pad"
 MANUAL = "--manual-session" in sys.argv
+BACKGROUND = "--background" in sys.argv
 ARMADA = (Path("/usr/libexec/armada/launch-steam").is_file()
           and Path("/usr/bin/steamos-session-select").is_file()
           and not os.environ.get("ARMADA_PLASMA_NESTED"))
 os.environ["GAMESYNC_ARMADA_MODE"] = "1" if ARMADA else "0"
 SOCKET = str(Path(os.environ["XDG_RUNTIME_DIR"]) / "gamesync-desktop.sock")
+
+
+def setup_steam(force=False):
+    enabled = maintenance.preference(DATA)
+    if force or (not (DATA / "steam-integration.prompted").exists()
+                 and not BACKGROUND and "--return-from-mode" not in sys.argv):
+        box = QMessageBox()
+        box.setWindowTitle("GameSync · Steam 集成")
+        box.setText("是否启用全部 Steam 集成功能？")
+        info = ("登录 KDE 后在托盘运行，自动检测 Steam 游戏。退出游戏后按设置备份和同步，"
+                "未纳管游戏会提示配置。\n\nSteam 完全退出后，仅为本机已配置并启用同步的游戏"
+                "自动写入启动选项，方便启动前检查云端存档。")
+        if ARMADA:
+            info += "\n\n进入游戏模式时将自动启动后台服务。"
+        if enabled:
+            info += "\n\n已检测到旧版集成。选择稍后决定会保留当前设置。"
+        box.setInformativeText(info + "\n\n可在「设置 → Steam 集成」更改。")
+        yes = box.addButton("全部启用", QMessageBox.ButtonRole.AcceptRole)
+        no = box.addButton("不启用", QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton("稍后决定", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        choice = box.clickedButton()
+        if choice in (yes, no):
+            try:
+                maintenance.configure(DATA, HERE, ARMADA, choice == yes)
+                enabled = choice == yes
+            except (OSError, subprocess.SubprocessError):
+                QMessageBox.warning(None, "GameSync", "未完成 Steam 集成设置。关闭集成前请先完全退出 Steam，"
+                                    "并检查用户服务是否正常。可稍后在设置中重试。")
+    return bool(enabled)
 
 
 def import_pad():
@@ -142,6 +177,9 @@ class Bridge(QObject):
                 self.window.quit()
             elif obj.get("event") == "desktop:show":
                 self.window.reveal()
+            elif obj.get("event") in ("desktop:install", "desktop:configure"):
+                self.window.restart = (obj["event"], obj["args"][0])
+                self.window.quit()
             else:
                 self.message.emit(raw)
 
@@ -170,6 +208,7 @@ class Window(QMainWindow):
     def __init__(self):
         super().__init__()
         self.quitting = False
+        self.restart = None
         self.setWindowTitle("GameSync")
         self.setWindowFlag(Qt.WindowType.FramelessWindowHint)
         self.setMinimumSize(720, 510)
@@ -213,6 +252,7 @@ class Window(QMainWindow):
         script.setSourceCode(bytes(channel_js.readAll()).decode() + "\n;\n" +
                              (HERE / "bridge.js").read_text(encoding="utf-8") +
                              "\nwindow.gamesyncGameMode = " + json.dumps(ARMADA) + ";" +
+                             "\nwindow.gamesyncSteamEnabled = " + json.dumps(bool(maintenance.preference(DATA))) + ";" +
                              "\nwindow.gamesyncLastSession = " + json.dumps(report) + ";" +
                              "\nwindow.gamesyncPendingSetup = " + json.dumps(pending) + ";" +
                              ("\nwindow.gamesyncManualSession = true;" if MANUAL else ""))
@@ -276,6 +316,9 @@ class Window(QMainWindow):
 
 
 def main():
+    global ARMADA
+    if "--check-installation" in sys.argv:
+        return 0
     os.umask(0o077)
     app = QApplication(sys.argv[:1])
     app.setApplicationName("GameSync")
@@ -287,7 +330,13 @@ def main():
     lock = QLockFile(str(PAD / "running.lock"))
     lock.setStaleLockTime(0)
     waiting = None
+    wait_until = time.monotonic() + 45
     while not lock.tryLock(150):
+        if BACKGROUND and time.monotonic() < wait_until:
+            time.sleep(0.35)
+            continue
+        if BACKGROUND:
+            return 0
         client = QLocalSocket()
         client.connectToServer(SOCKET)
         if client.waitForConnected(150):
@@ -327,6 +376,12 @@ def main():
             return 1
     if "--import-pad" in sys.argv:
         return 0
+    enabled = setup_steam("--configure-steam" in sys.argv)
+    if BACKGROUND and not enabled:
+        return 0
+    ARMADA = ARMADA and enabled
+    os.environ["GAMESYNC_STEAM_INTEGRATION"] = "1" if enabled else "0"
+    os.environ["GAMESYNC_ARMADA_MODE"] = "1" if ARMADA else "0"
     server = QLocalServer()
     server.removeServer(SOCKET)
     if not server.listen(SOCKET):
@@ -340,12 +395,32 @@ def main():
         window.reveal()
 
     server.newConnection.connect(raise_window)
-    window.showMaximized()
+    if not BACKGROUND or window.has_note or not window.tray.isVisible():
+        window.showMaximized()
     code = app.exec()
     if window.bridge.core.state() != QProcess.ProcessState.NotRunning:
         window.bridge.core.closeWriteChannel()
         window.bridge.core.waitForFinished(5000)
     server.close()
+    if window.restart:
+        event, receipt = window.restart
+        if (window.bridge.core.state() != QProcess.ProcessState.NotRunning
+                or window.bridge.core.exitCode() != 0):
+            QMessageBox.warning(None, "GameSync", "后台未正常关闭，已取消本次操作。")
+            return 1
+        args = ["--manual-session"] if MANUAL else []
+        if event == "desktop:install":
+            try:
+                maintenance.install(receipt, DATA, HERE)
+            except Exception as error:
+                QMessageBox.warning(None, "GameSync", "安装失败，请检查安装目录和下载包。\n" + str(error)[:200])
+        else:
+            args.append("--configure-steam")
+        # Keep the shared lock through replacement. Start the new Qt host with
+        # the same user, environment and manual-session preference.
+        lock.unlock()
+        os.chdir(HERE)
+        os.execv(str(HERE / "GameSync.sh"), ["GameSync.sh", *args])
     return code
 
 

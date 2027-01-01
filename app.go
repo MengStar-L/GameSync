@@ -290,13 +290,13 @@ func (a *App) startDesktop(ctx context.Context, automaticSync bool) {
 	go a.requeuePendingBackupOperations()
 	go a.verifyAccounts(false)
 	if automaticSync {
-		a.startSteamWatch(ctx)
-		a.stopLaunchService = a.startLaunchService(ctx, true)
+		if runtime.GOOS != "linux" || os.Getenv("GAMESYNC_STEAM_INTEGRATION") == "1" {
+			a.startSteamWatch(ctx)
+			a.stopLaunchService = a.startLaunchService(ctx, true)
+		}
 		a.startBackgroundSyncScheduler()
 	}
-	if runtime.GOOS != "linux" {
-		a.startUpdateCheckScheduler()
-	}
+	a.startUpdateCheckScheduler()
 }
 
 func (a *App) recoverInterruptedBackupRestores() error {

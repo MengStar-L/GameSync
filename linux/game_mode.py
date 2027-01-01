@@ -12,7 +12,9 @@ root = Path(os.environ.get("XDG_DATA_HOME", ""))
 if not root.is_absolute():
     root = Path.home() / ".local/share"
 ticket = root / "gamesync-desktop/game-mode-launch.json"
-if not (ticket.parent / "state.json").is_file():
+if (not (ticket.parent / "state.json").is_file()
+        or not (ticket.parent / "steam-auto-launch.enabled").is_file()
+        or (ticket.parent / "steam-integration.disabled").exists()):
     sys.exit(0)
 (root / "gamesync-pad").mkdir(parents=True, exist_ok=True)
 app = QCoreApplication(["GameSync"])
